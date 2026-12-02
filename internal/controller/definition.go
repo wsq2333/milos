@@ -12,7 +12,7 @@ import (
 	"github.com/wsq2333/milos/internal/execution"
 	"github.com/wsq2333/milos/internal/resources"
 	"github.com/wsq2333/milos/internal/workflow"
-	corev1 "k8s.io/api/core/v1"
+	"github.com/wsq2333/milos/internal/workload"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
@@ -153,29 +153,21 @@ func prepare(run *milosv1.WorkflowRun) ([]workflow.Node, string, error) {
 }
 
 func request(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status milosv1.NodeStatus) execution.Request {
-	c := node.Container
-	automount := false
+	var resolved *milosv1.ResolvedTask
+	digest := run.Status.DefinitionDigest
+	if snap, ok := run.Status.ResolvedTasks[node.Name]; ok && node.Requirements != nil {
+		resolved = &snap
+		if status.Decision != nil {
+			digest = status.Decision.ExecutionDigest
+		}
+	}
 	req := execution.Request{
 		Configuration: configuration(run.Spec.Execution),
 		Key:           execution.Key{WorkflowUID: run.UID, NodeID: node.Name, Attempt: status.Attempt, DispatchGeneration: status.DispatchGeneration},
-		Namespace:     run.Namespace, WorkflowName: run.Name, OwnerAPIVersion: milosv1.GroupVersion.String(), Digest: run.Status.DefinitionDigest,
-		PodSpec: corev1.PodSpec{
-			RestartPolicy: corev1.RestartPolicyNever, SchedulerName: run.Spec.Execution.Scheduler.Name,
-			AutomountServiceAccountToken: &automount, ServiceAccountName: run.Spec.Definition.ServiceAccountName,
-			ImagePullSecrets: run.Spec.Definition.ImagePullSecrets, Volumes: run.Spec.Definition.Volumes,
-			Containers: []corev1.Container{{Name: "main", Image: c.Image, Command: c.Command, Args: c.Args, Env: c.Env, Resources: c.Resources, VolumeMounts: c.VolumeMounts, WorkingDir: c.WorkingDir, ImagePullPolicy: c.ImagePullPolicy}},
-		},
-	}
-	if snap, ok := run.Status.ResolvedTasks[node.Name]; ok && node.Requirements != nil {
-		req.PodSpec.NodeSelector = snap.Constraints.DeepCopy().NodeSelector
-		req.PodSpec.Tolerations = snap.Constraints.DeepCopy().Tolerations
-		req.PodSpec.Containers[0].Resources = *snap.Resources.DeepCopy()
-		if status.Decision != nil {
-			req.Digest = status.Decision.ExecutionDigest
-		}
+		Namespace:     run.Namespace, WorkflowName: run.Name, OwnerAPIVersion: milosv1.GroupVersion.String(), Digest: digest,
+		PodSpec: workload.CompilePod(run.Spec.Definition, node, run.Spec.Execution.Scheduler.Name, resolved),
 	}
 	return req
-
 }
 
 func configuration(c milosv1.ExecutionConfig) execution.Configuration {
