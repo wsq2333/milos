@@ -32,6 +32,8 @@ Planned features are design goals, not current capabilities. See the [roadmap](#
 flowchart LR
     W["WorkflowRun<br/>Immutable spec + durable status"] <--> R["Reconciler<br/>Coordination and persistence"]
     R <--> P["DAG Planner<br/>Dependencies and parallelism"]
+    W --> C["Pod Compiler<br/>Definition + resolved snapshot"]
+    C -->|Base PodSpec| R
     R <--> B["Backend Router<br/>Ensure / Observe / Stop / Collect"]
     B --> N["NativePod<br/>Default local execution"]
     B --> S["ScheduledPod<br/>Optional integrations"]
@@ -42,6 +44,7 @@ flowchart LR
 ```
 
 - **Workflow core:** the planner computes ready nodes without knowing queue or scheduler types. The reconciler persists execution intent before creation and terminal results before starting successors.
+- **Workload construction:** a pure Pod compiler builds the base PodSpec from immutable definitions and persisted profile snapshots. The controller attaches execution identity; backends add scheduling metadata and manage resource lifecycle. See [the compiler boundary](docs/workload-compilation.md).
 - **Execution layer:** backends share Pod identity and lifecycle helpers. Kueue owns admission, MultiKueue owns remote dispatch, and Volcano owns node scheduling. Milos observes worker resources directly before accepting remote results or confirming cleanup.
 - **Persistent state:** `WorkflowRun.spec` stores immutable inputs; `status` stores node results and resource identities. Kubernetes APIs hold active state; no external database is required.
 
@@ -61,6 +64,7 @@ milos/
 │   ├── resources/           # Profile validation, resolution and snapshot digests
 │   ├── workflow/            # Pure DAG validation and planner
 │   ├── controller/          # Reconciliation, durable decisions and node timeouts
+│   ├── workload/            # Pure Pod compilation from definitions and snapshots
 │   ├── execution/           # Backend lifecycle contract and configuration validation
 │   ├── backends/
 │   │   ├── router.go        # Select the execution path

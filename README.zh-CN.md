@@ -32,6 +32,8 @@ Milos 的目标是提升训练与推理工作流的调度和资源分配效率�
 flowchart LR
     W["WorkflowRun<br/>不可变 spec + 持久化 status"] <--> R["Reconciler<br/>协调与持久化"]
     R <--> P["DAG Planner<br/>依赖与并行度"]
+    W --> C["Pod Compiler<br/>定义 + 已解析快照"]
+    C -->|基础 PodSpec| R
     R <--> B["Backend Router<br/>Ensure / Observe / Stop / Collect"]
     B --> N["NativePod<br/>默认本地执行"]
     B --> S["ScheduledPod<br/>可选集成"]
@@ -42,6 +44,7 @@ flowchart LR
 ```
 
 - **工作流核心**：planner 计算就绪节点，不感知队列或调度器类型；reconciler 在创建资源前持久化执行意图，在启动后继前持久化前驱终态。
+- **工作负载构建**：纯 Pod compiler 根据不可变定义和已持久化的 profile 快照生成基础 PodSpec。controller 附加执行身份，后端补充调度元数据并管理资源生命周期。参见 [compiler 边界设计](docs/workload-compilation.md)。
 - **执行层**：各后端复用 Pod 身份校验与生命周期逻辑。Kueue 负责准入，MultiKueue 负责远端分发，Volcano 负责节点调度。Milos 直接观察 worker 资源，再接受远端结果或确认清理完成。
 - **持久化状态**：`WorkflowRun.spec` 保存不可变输入，`status` 保存节点结果和资源身份。活跃状态存放在 Kubernetes API 中，无需外部数据库。
 
@@ -61,6 +64,7 @@ milos/
 │   ├── resources/           # Profile validation, resolution and snapshot digests
 │   ├── workflow/            # Pure DAG validation and planner
 │   ├── controller/          # Reconciliation, durable decisions and node timeouts
+│   ├── workload/            # Pure Pod compilation from definitions and snapshots
 │   ├── execution/           # Backend lifecycle contract and configuration validation
 │   ├── backends/
 │   │   ├── router.go        # Select the execution path

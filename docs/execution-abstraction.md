@@ -14,6 +14,8 @@ Define an internal `ExecutionBackend` between Workflow Reconciler and Kubernetes
 flowchart TD
     I[Argo subset import] --> D[Immutable definition and execution snapshot]
     D --> R[Workflow Reconciler]
+    D --> C[Pure Pod compiler]
+    C -->|Base PodSpec from definition and persisted profile| R
     P[Pure DAG Planner] <--> R
     R --> B[ExecutionBackend lifecycle interface]
     B --> N[NativePodBackend / first release]
@@ -28,6 +30,16 @@ flowchart TD
 ```
 
 `ExecutionBackend` is an in-process Go interface, not a new service, dynamic plugin system, or separate CRD. WorkflowRun.status remains the sole authoritative record of finalized node results.
+
+The implemented [workload compiler boundary](workload-compilation.md) separates
+base Pod construction from workflow control. `internal/workload.CompilePod` is a
+pure function of the immutable definition, node, scheduler, and optional persisted
+resolved-task snapshot. It returns an independently owned PodSpec without API
+reads, status writes, or dependency decisions. The controller validates and
+persists inputs and execution intent, then supplies identity and the compiled
+spec to the backend. Backends retain scheduling decorations and auxiliary-resource
+lifecycle. This remains a single-Pod contract; it does not implement DRA or a
+generic Job compiler.
 
 ## 2. Three dimensions with validated combinations
 
@@ -200,6 +212,7 @@ Watches only map resources to workflows; mapping rules belong to backend startup
 internal/
 ├── workflow/                 # Pure DAG validation and planner
 ├── controller/               # Lifecycle coordination and durable state
+├── workload/                 # Pure base PodSpec compilation from persisted inputs
 ├── execution/                # Contract and configuration validation
 ├── backends/
 │   ├── router.go             # Select the execution path
@@ -208,7 +221,12 @@ internal/
 └── pod/                      # Shared lifecycle, builder and identity checks
 ```
 
-The dependency direction is `controller → execution contract ← backends`; the planner does not depend on backends. The startup entrypoint injects a router. Backends neither call the planner nor patch WorkflowRun status directly. Optional APIs are accessed structurally without importing upstream controllers.
+The dependency direction is `controller → execution contract ← backends`; the
+controller also calls the pure workload compiler. The compiler depends only on
+API data types, and the planner does not depend on backends or Kubernetes. The
+startup entrypoint injects a router. Backends neither call the planner nor patch
+WorkflowRun status directly. Optional APIs are accessed structurally without
+importing upstream controllers.
 
 ## 10. Staged validation
 
