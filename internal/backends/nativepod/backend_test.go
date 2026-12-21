@@ -30,7 +30,7 @@ func fixture(t *testing.T) (*Backend, execution.Request) {
 	}).Build()
 	return &Backend{Client: c, Reader: c}, execution.Request{
 		Key: execution.Key{WorkflowUID: "workflow-uid", NodeID: "train"}, Namespace: "default", WorkflowName: "test", OwnerAPIVersion: "milos.example.io/v1alpha1", Digest: "digest",
-		PodSpec: corev1.PodSpec{SchedulerName: corev1.DefaultSchedulerName, RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+		Workload: execution.Workload{Pod: &corev1.PodSpec{SchedulerName: corev1.DefaultSchedulerName, RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "main", Image: "test"}}}},
 	}
 }
 
@@ -80,7 +80,7 @@ func TestIdentityConflict(t *testing.T) {
 	if err := b.Client.Update(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Stop(ctx, r, execution.Handle{PodName: p.Name, PodUID: "different-uid"}); !errors.Is(err, execution.ErrIdentityConflict) {
+	if _, err := b.Stop(ctx, r, execution.Handle{Primary: executionpod.Ref(p.Name, "different-uid")}); !errors.Is(err, execution.ErrIdentityConflict) {
 		t.Fatalf("ignored UID mismatch: %v", err)
 	}
 }
@@ -95,12 +95,12 @@ func TestCollectRequiresDurableResult(t *testing.T) {
 	if _, err := b.Collect(ctx, r, update.Handle, execution.ResultAck{}); !errors.Is(err, execution.ErrResultUnconfirmed) {
 		t.Fatalf("collected without ack: %v", err)
 	}
-	ack := execution.ResultAck{Key: r.Key, PodUID: update.Handle.PodUID, Phase: "Succeeded"}
+	ack := execution.ResultAck{Key: r.Key, Primary: update.Handle.Primary, Phase: "Succeeded"}
 	if _, err := b.Collect(ctx, r, update.Handle, ack); !errors.Is(err, execution.ErrResultUnconfirmed) {
 		t.Fatalf("collected live Pod: %v", err)
 	}
 	p := &corev1.Pod{}
-	if err := b.Client.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: update.Handle.PodName}, p); err != nil {
+	if err := b.Client.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: update.Handle.Primary.Name}, p); err != nil {
 		t.Fatal(err)
 	}
 	p.Status.Phase = corev1.PodSucceeded
@@ -124,7 +124,7 @@ func TestStopWaitsForDeletion(t *testing.T) {
 	if err := b.Client.Create(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	h := execution.Handle{PodName: p.Name, PodUID: p.UID}
+	h := execution.Handle{Primary: executionpod.Ref(p.Name, p.UID)}
 	for range 2 {
 		u, err := b.Stop(ctx, r, h)
 		if err != nil || u.Complete {
@@ -145,5 +145,31 @@ func TestStopWaitsForDeletion(t *testing.T) {
 	u, err := b.Stop(ctx, r, h)
 	if err != nil || !u.Complete {
 		t.Fatalf("stop did not converge: %+v %v", u, err)
+	}
+}
+
+func TestIdentityOnlyRequestCannotCreateButCanRecoverAndStop(t *testing.T) {
+	b, r := fixture(t)
+	ctx := context.Background()
+	identity := r
+	identity.Workload = execution.Workload{}
+	if _, err := b.Ensure(ctx, identity, execution.Handle{}); err == nil {
+		t.Fatal("created a Pod without a payload")
+	}
+	u, err := b.Ensure(ctx, r, execution.Handle{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := b.Observe(ctx, identity, execution.Handle{})
+	if err != nil || o.Handle.Primary != executionpod.Ref(r.Key.Name(), "pod-uid") {
+		t.Fatalf("did not recover primary: %+v %v", o, err)
+	}
+	foreign := u.Handle
+	foreign.Primary.Kind = "Job"
+	if _, err := b.Stop(ctx, identity, foreign); !errors.Is(err, execution.ErrIdentityConflict) {
+		t.Fatalf("accepted foreign primary: %v", err)
+	}
+	if stopped, err := b.Stop(ctx, identity, o.Handle); err != nil || stopped.Complete {
+		t.Fatalf("expected deletion to start: %+v %v", stopped, err)
 	}
 }

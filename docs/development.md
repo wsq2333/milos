@@ -23,8 +23,9 @@ make generate manifests
 | `api/v1alpha1` | WorkflowRun spec/status, schema defaults, immutable execution inputs, irreversible cancellation |
 | `internal/workflow` | Kubernetes-independent DAG validation, deterministic readiness, parallelism, failure propagation |
 | `internal/controller` | Input validation, intent/result persistence, reconciliation, cancellation, deadline and finalizer cleanup |
-| `internal/execution` | Ensure, Observe, Stop and Collect lifecycle contract |
-| `internal/pod` | Stable identity, owner references, execution digest and UID verification |
+| `internal/execution` | Stable execution keys, primary resource references and backend lifecycle contract |
+| `internal/workload` | Pure compilation of the typed input for Ensure |
+| `internal/pod` | Pod construction, owner references, digest and UID verification, shared Pod lifecycle |
 | `internal/backends/nativepod` | Idempotent local Pod creation, observation and deletion |
 | `internal/backends/scheduledpod` | Optional Kueue, MultiKueue and Volcano lifecycle adapters |
 | `internal/backends` | Configuration-based backend routing |

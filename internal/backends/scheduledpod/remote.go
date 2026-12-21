@@ -21,7 +21,7 @@ func prebuilt(p *corev1.Pod) string {
 	return p.Labels[PrebuiltKey]
 }
 func (b *Backend) verifyRemote(p *corev1.Pod, r execution.Request, h execution.Handle, cluster string) error {
-	if p.Name != executionpod.Name(r.Key) || p.Namespace != r.Namespace || p.Annotations[executionpod.IdentityAnnotation] != executionpod.Identity(r.Key) || p.Annotations[executionpod.DigestAnnotation] != r.Digest || p.Labels[OriginLabel] != b.Origin || prebuilt(p) == "" || (h.WorkloadName != "" && prebuilt(p) != h.WorkloadName) {
+	if p.Name != r.Key.Name() || p.Namespace != r.Namespace || p.Annotations[executionpod.IdentityAnnotation] != r.Key.Identity() || p.Annotations[executionpod.DigestAnnotation] != r.Digest || p.Labels[OriginLabel] != b.Origin || prebuilt(p) == "" || (h.WorkloadName != "" && prebuilt(p) != h.WorkloadName) {
 		return fmt.Errorf("%w: remote Pod in %s", execution.ErrIdentityConflict, cluster)
 	}
 	if h.WorkerPodUID != "" && (h.WorkerCluster != cluster || h.WorkerPodUID != p.UID) {
@@ -42,7 +42,7 @@ func (b *Backend) observeRemote(ctx context.Context, r execution.Request, o exec
 	for _, name := range r.Configuration.WorkerClusters {
 		reader := b.Workers[name]
 		p := &corev1.Pod{}
-		err := reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: executionpod.Name(r.Key)}, p)
+		err := reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: r.Key.Name()}, p)
 		if apierrors.IsNotFound(err) {
 			continue
 		}
@@ -106,7 +106,7 @@ func (b *Backend) workersClear(ctx context.Context, r execution.Request, h execu
 			return false, fmt.Errorf("worker reader %q is unavailable", name)
 		}
 		p := &corev1.Pod{}
-		err := reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: executionpod.Name(r.Key)}, p)
+		err := reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: r.Key.Name()}, p)
 		if err == nil {
 			// During cleanup a replaced remote Pod still blocks completion. Milos does not delete it.
 			unbound := h
@@ -125,7 +125,7 @@ func (b *Backend) workersClear(ctx context.Context, r execution.Request, h execu
 		}
 		// Kueue v0.20 uses pod-<PodName>-<hash>, optionally truncating the prefix to 57
 		// characters. Inspect both prefixes when a crash lost the Workload association.
-		prefix := "pod-" + executionpod.Name(r.Key)
+		prefix := "pod-" + r.Key.Name()
 		short := prefix
 		if len(short) > 57 {
 			short = short[:57]

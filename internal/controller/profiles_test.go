@@ -67,7 +67,7 @@ func TestProfileReplayAfterSourceRemoval(t *testing.T) {
 					h.until(func(r *v1.WorkflowRun) bool { return r.Status.Nodes["prepare"].ExecutionIntentRecorded })
 				}
 				r = h.run()
-				before := request(r, r.Spec.Definition.Nodes[0], r.Status.Nodes["prepare"])
+				before := ensureRequest(r, r.Spec.Definition.Nodes[0], r.Status.Nodes["prepare"])
 				var created *corev1.Pod
 				if checkpoint == "created before handle" {
 					b := &nativepod.Backend{Client: h.c, Reader: h.c}
@@ -93,7 +93,7 @@ func TestProfileReplayAfterSourceRemoval(t *testing.T) {
 				// Each step constructs a fresh reconciler and backend.
 				h.waitPod("prepare")
 				r = h.run()
-				after := request(r, r.Spec.Definition.Nodes[0], r.Status.Nodes["prepare"])
+				after := ensureRequest(r, r.Spec.Definition.Nodes[0], r.Status.Nodes["prepare"])
 				if checkpoint == "snapshot" {
 					// Intent commits the execution digest after the earlier snapshot.
 					before.Digest = r.Status.Nodes["prepare"].Decision.ExecutionDigest
@@ -171,5 +171,40 @@ func TestInvalidPersistedProfileBlocksCreation(t *testing.T) {
 				t.Fatalf("invalid persisted inputs were not reported: %+v", conditions)
 			}
 		})
+	}
+}
+
+func TestCancelProfiledExecutionAfterSnapshotLoss(t *testing.T) {
+	h := newHarness(t)
+	r := h.run()
+	r.Spec.Definition.Nodes[0].Requirements = &v1.TaskRequirements{ProfileRef: v1.ProfileReference{Name: "gpu"}}
+	if err := h.c.Update(h.ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	profile := &v1.ResourceProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu", Namespace: "default"},
+		Spec:       v1.ResourceProfileSpec{NodeSelector: map[string]string{"hardware.example/model": "large"}},
+	}
+	if err := h.c.Create(h.ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	h.waitPod("prepare")
+	r = h.run()
+	r.Status.ResolvedTasks = nil
+	if err := h.c.Status().Update(h.ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	r = h.run()
+	req := identityRequest(r, r.Spec.Definition.Nodes[0], r.Status.Nodes["prepare"])
+	if req.Workload.Pod != nil || req.Digest != r.Status.Nodes["prepare"].Decision.ExecutionDigest {
+		t.Fatal("cleanup must use the committed decision without a compiled workload")
+	}
+	r.Spec.DesiredState = "Cancelled"
+	if err := h.c.Update(h.ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	h.until(func(r *v1.WorkflowRun) bool { return r.Status.Phase == "Cancelled" })
+	if len(h.pods()) != 0 || !h.run().Status.Nodes["prepare"].CleanupComplete {
+		t.Fatal("lost profile snapshot prevented cleanup")
 	}
 }

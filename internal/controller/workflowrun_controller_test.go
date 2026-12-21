@@ -166,7 +166,7 @@ func TestCancelAfterCreateBeforeHandleCommit(t *testing.T) {
 	run := h.run()
 	s := run.Status.Nodes["prepare"]
 	b := &nativepod.Backend{Client: h.c, Reader: h.c}
-	if _, err := b.Ensure(h.ctx, request(run, run.Spec.Definition.Nodes[0], s), executionHandle(s)); err != nil {
+	if _, err := b.Ensure(h.ctx, ensureRequest(run, run.Spec.Definition.Nodes[0], s), executionHandle(s)); err != nil {
 		t.Fatal(err)
 	}
 	// The Pod exists, but its UID has not yet been committed to WorkflowRun status.

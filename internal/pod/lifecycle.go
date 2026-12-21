@@ -18,11 +18,11 @@ type Lifecycle struct {
 }
 
 func (b *Lifecycle) Get(ctx context.Context, r execution.Request, h execution.Handle) (*corev1.Pod, error) {
-	if h.PodName != "" && h.PodName != Name(r.Key) {
-		return nil, execution.ErrIdentityConflict
+	if err := CheckPrimary(r.Key, h.Primary); err != nil {
+		return nil, err
 	}
 	p := &corev1.Pod{}
-	if err := b.Reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: Name(r.Key)}, p); err != nil {
+	if err := b.Reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: r.Key.Name()}, p); err != nil {
 		return nil, err
 	}
 	if err := Verify(p, r, h); err != nil {
@@ -32,14 +32,14 @@ func (b *Lifecycle) Get(ctx context.Context, r execution.Request, h execution.Ha
 }
 
 func BindHandle(h execution.Handle, p *corev1.Pod) execution.Handle {
-	h.PodName, h.PodUID = p.Name, p.UID
+	h.Primary = Ref(p.Name, p.UID)
 	return h
 }
 
 func (b *Lifecycle) Ensure(ctx context.Context, r execution.Request, h execution.Handle, desired *corev1.Pod) (execution.Update, error) {
 	p, err := b.Get(ctx, r, h)
 	if apierrors.IsNotFound(err) {
-		if h.PodUID != "" {
+		if h.Primary.UID != "" {
 			return execution.Update{}, execution.ErrResourceMissing
 		}
 		p = desired.DeepCopy()
@@ -58,7 +58,7 @@ func (b *Lifecycle) Observe(ctx context.Context, r execution.Request, h executio
 	p, err := b.Get(ctx, r, h)
 	if apierrors.IsNotFound(err) {
 		reason := "NotCreated"
-		if h.PodUID != "" {
+		if h.Primary.UID != "" {
 			reason = "ResourceMissing"
 		}
 		stage := "ObservationUnavailable"
@@ -162,7 +162,7 @@ func (b *Lifecycle) Stop(ctx context.Context, r execution.Request, h execution.H
 }
 
 func (b *Lifecycle) Collect(ctx context.Context, r execution.Request, h execution.Handle, ack execution.ResultAck) (execution.Update, error) {
-	if ack.Key != r.Key || ack.PodUID == "" || ack.PodUID != h.PodUID || (ack.Phase != "Succeeded" && ack.Phase != "Failed") {
+	if !ack.Confirms(r.Key, h) {
 		return execution.Update{}, execution.ErrResultUnconfirmed
 	}
 	p, err := b.Get(ctx, r, h)

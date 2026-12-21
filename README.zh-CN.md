@@ -32,8 +32,8 @@ Milos 的目标是提升训练与推理工作流的调度和资源分配效率�
 flowchart LR
     W["WorkflowRun<br/>不可变 spec + 持久化 status"] <--> R["Reconciler<br/>协调与持久化"]
     R <--> P["DAG Planner<br/>依赖与并行度"]
-    W --> C["Pod Compiler<br/>定义 + 已解析快照"]
-    C -->|基础 PodSpec| R
+    W --> C["Workload Compiler<br/>定义 + 已解析快照"]
+    C -->|Pod 执行输入| R
     R <--> B["Backend Router<br/>Ensure / Observe / Stop / Collect"]
     B --> N["NativePod<br/>默认本地执行"]
     B --> S["ScheduledPod<br/>可选集成"]
@@ -44,7 +44,7 @@ flowchart LR
 ```
 
 - **工作流核心**：planner 计算就绪节点，不感知队列或调度器类型；reconciler 在创建资源前持久化执行意图，在启动后继前持久化前驱终态。
-- **工作负载构建**：纯 Pod compiler 根据不可变定义和已持久化的 profile 快照生成基础 PodSpec。controller 附加执行身份，后端补充调度元数据并管理资源生命周期。参见 [compiler 边界设计](docs/workload-compilation.md)。
+- **执行身份** — 只有 `Ensure` 需要[编译后的工作负载](docs/workload-compilation.md)。观察和清理使用执行键和[主资源引用](docs/execution-abstraction.md)。v1 的主资源为本地 Pod 或管理集群的 Pod。
 - **执行层**：各后端复用 Pod 身份校验与生命周期逻辑。Kueue 负责准入，MultiKueue 负责远端分发，Volcano 负责节点调度。Milos 直接观察 worker 资源，再接受远端结果或确认清理完成。
 - **持久化状态**：`WorkflowRun.spec` 保存不可变输入，`status` 保存节点结果和资源身份。活跃状态存放在 Kubernetes API 中，无需外部数据库。
 
@@ -64,8 +64,8 @@ milos/
 │   ├── resources/           # Profile validation, resolution and snapshot digests
 │   ├── workflow/            # Pure DAG validation and planner
 │   ├── controller/          # Reconciliation, durable decisions and node timeouts
-│   ├── workload/            # Pure Pod compilation from definitions and snapshots
-│   ├── execution/           # Backend lifecycle contract and configuration validation
+│   ├── workload/            # Typed workload compilation (Pod in v1)
+│   ├── execution/           # Execution keys, primary references and lifecycle
 │   ├── backends/
 │   │   ├── router.go        # Select the execution path
 │   │   ├── nativepod/       # Default local Pod backend
@@ -150,6 +150,8 @@ DRA 集成仍是规划，尚未实现。现有 device-plugin profile 保持原�
 - [ ] **扩大真实集群验收**：工作流超时、控制器重启与故障切换、MultiKueue 分发与取消及 worker 失联、GPU 负载和生产规模行为。
 - [x] **增加节点超时控制**：节点总耗时及主容器运行预算、节点级覆盖和等待原因展示；已有单元测试与隔离 API 测试覆盖，真实集群验收仍待完成。
 - [x] **增加原生 ResourceProfile 与目录发现**：严格 Milos 编写格式、持久化 native/default 决策、强制执行的节点选择与资源边界，以及 profile list/describe；硬件观测和真实 GPU 放置仍未验证。
+- [x] **解耦执行身份。** 引入类型明确的创建输入和主资源引用，保留 v1 Pod API 与现有调度路径。
+- [ ] **接入 [TrainJob](docs/trainjob-execution.md)。** 用一个 DAG 节点表示固定规模的分布式训练任务，允许同一工作流复用现有 Pod 节点。
 - [ ] **H1 — 复用设备清单**：只读 Node/ResourceSlice 目录、可信补充信息和分层视图，不另建重复的设备数据库。
 - [ ] **H2 — 增加 DRA 原生 profile**：经过批准的 claim template、不可变策略约束、claim 身份与清理，以及重启恢复；保留现有 profile 行为。
 - [ ] **H3 — 集成 Kueue DRA 与 TAS**：配额映射、设备可行性检查、经过授权的优先级和等待诊断；Volcano 单独验证。

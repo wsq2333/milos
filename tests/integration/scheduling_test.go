@@ -86,7 +86,15 @@ func TestSchedulingAPIContract(t *testing.T) {
 			if err := manager.Create(ctx, run); err != nil {
 				t.Fatal(err)
 			}
-			r := execution.Request{Key: execution.Key{WorkflowUID: run.UID, NodeID: "one"}, Namespace: "test", WorkflowName: run.Name, OwnerAPIVersion: milosv1.GroupVersion.String(), Digest: "test", Configuration: execution.Configuration{Backend: execution.KueueBackend, Scheduler: "default-scheduler", QueueName: "local"}, PodSpec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, SchedulerName: "default-scheduler", Containers: []corev1.Container{{Name: "main", Image: "test"}}}}
+			r := execution.Request{
+				Key:       execution.Key{WorkflowUID: run.UID, NodeID: "one"},
+				Namespace: "test", WorkflowName: run.Name, OwnerAPIVersion: milosv1.GroupVersion.String(), Digest: "test",
+				Configuration: execution.Configuration{Backend: execution.KueueBackend, Scheduler: "default-scheduler", QueueName: "local"},
+				Workload: execution.Workload{Pod: &corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever, SchedulerName: "default-scheduler",
+					Containers: []corev1.Container{{Name: "main", Image: "test"}},
+				}},
+			}
 			if mode == "volcano" {
 				r.Configuration.Backend = execution.NativeBackend
 				r.Configuration.QueueName = ""
@@ -94,7 +102,7 @@ func TestSchedulingAPIContract(t *testing.T) {
 			if mode == "volcano" || mode == "combined" {
 				r.Configuration.Scheduler = "volcano"
 				r.Configuration.VolcanoQueue = "batch"
-				r.PodSpec.SchedulerName = "volcano"
+				r.Workload.Pod.SchedulerName = "volcano"
 			}
 			if mode == "multikueue" {
 				r.Configuration.Backend = execution.MultiKueueBackend
@@ -114,7 +122,7 @@ func TestSchedulingAPIContract(t *testing.T) {
 				}
 			}
 			p := &corev1.Pod{}
-			if err := manager.Get(ctx, client.ObjectKey{Namespace: "test", Name: h.PodName}, p); err != nil {
+			if err := manager.Get(ctx, client.ObjectKey{Namespace: "test", Name: h.Primary.Name}, p); err != nil {
 				t.Fatal(err)
 			}
 			var wl *unstructured.Unstructured
@@ -152,11 +160,17 @@ func TestSchedulingAPIContract(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Recovery and cleanup should work without a compiled Pod.
+			r.Workload = execution.Workload{}
 			o, err := b.Observe(ctx, r, h)
 			if err != nil {
 				t.Fatal(err)
 			}
 			h = o.Handle
+			want := execution.ResourceRef{APIVersion: "v1", Kind: "Pod", Name: p.Name, UID: p.UID}
+			if h.Primary != want || (rp != nil && h.WorkerPodUID != rp.UID) {
+				t.Fatalf("wrong manager or worker identity: %+v", h)
+			}
 			if mode == "multikueue" && o.Source != "WorkerPod" {
 				t.Fatalf("wrong source: %+v", o)
 			}

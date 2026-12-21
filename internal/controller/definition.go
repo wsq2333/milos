@@ -10,6 +10,7 @@ import (
 
 	milosv1 "github.com/wsq2333/milos/api/v1alpha1"
 	"github.com/wsq2333/milos/internal/execution"
+	executionpod "github.com/wsq2333/milos/internal/pod"
 	"github.com/wsq2333/milos/internal/resources"
 	"github.com/wsq2333/milos/internal/workflow"
 	"github.com/wsq2333/milos/internal/workload"
@@ -152,32 +153,58 @@ func prepare(run *milosv1.WorkflowRun) ([]workflow.Node, string, error) {
 	return nodes, hex.EncodeToString(sum[:]), nil
 }
 
-func request(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status milosv1.NodeStatus) execution.Request {
-	var resolved *milosv1.ResolvedTask
+func executionKey(run *milosv1.WorkflowRun, name string, s milosv1.NodeStatus) execution.Key {
+	return execution.Key{WorkflowUID: run.UID, NodeID: name, Attempt: s.Attempt, DispatchGeneration: s.DispatchGeneration}
+}
+
+// identityRequest is sufficient for observation and cleanup. A committed
+// profile decision remains authoritative even if its snapshot is lost.
+func identityRequest(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status milosv1.NodeStatus) execution.Request {
 	digest := run.Status.DefinitionDigest
+	if node.Requirements != nil && status.Decision != nil {
+		digest = status.Decision.ExecutionDigest
+	}
+	return execution.Request{
+		Configuration: configuration(run.Spec.Execution),
+		Key:           executionKey(run, node.Name, status),
+		Namespace:     run.Namespace, WorkflowName: run.Name, OwnerAPIVersion: milosv1.GroupVersion.String(), Digest: digest,
+	}
+}
+
+// Only Ensure needs a payload. Validation and snapshot verification precede dispatch.
+func ensureRequest(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status milosv1.NodeStatus) execution.Request {
+	req := identityRequest(run, node, status)
+	var resolved *milosv1.ResolvedTask
 	if snap, ok := run.Status.ResolvedTasks[node.Name]; ok && node.Requirements != nil {
 		resolved = &snap
-		if status.Decision != nil {
-			digest = status.Decision.ExecutionDigest
-		}
 	}
-	req := execution.Request{
-		Configuration: configuration(run.Spec.Execution),
-		Key:           execution.Key{WorkflowUID: run.UID, NodeID: node.Name, Attempt: status.Attempt, DispatchGeneration: status.DispatchGeneration},
-		Namespace:     run.Namespace, WorkflowName: run.Name, OwnerAPIVersion: milosv1.GroupVersion.String(), Digest: digest,
-		PodSpec: workload.CompilePod(run.Spec.Definition, node, run.Spec.Execution.Scheduler.Name, resolved),
-	}
+	req.Workload = workload.Compile(run.Spec.Definition, node, req.Configuration.Scheduler, resolved)
 	return req
 }
 
 func configuration(c milosv1.ExecutionConfig) execution.Configuration {
 	return execution.Configuration{Backend: c.Backend, Scheduler: c.Scheduler.Name, QueueName: c.Admission.QueueRef, VolcanoQueue: c.Scheduler.QueueName, AdmissionCheck: c.Placement.AdmissionCheck, WorkerClusters: c.Placement.WorkerClusters}
 }
+
+// v1 stores the primary Pod in its original status fields.
 func executionHandle(s milosv1.NodeStatus) execution.Handle {
-	return execution.Handle{PodName: s.PodName, PodUID: types.UID(s.PodUID), WorkloadName: s.WorkloadName, WorkloadUID: types.UID(s.WorkloadUID), PodGroupUID: types.UID(s.PodGroupUID), WorkerCluster: s.WorkerCluster, WorkerPodUID: types.UID(s.WorkerPodUID), WorkerWorkloadUID: types.UID(s.WorkerWorkloadUID)}
+	h := execution.Handle{
+		WorkloadName: s.WorkloadName, WorkloadUID: types.UID(s.WorkloadUID), PodGroupUID: types.UID(s.PodGroupUID),
+		WorkerCluster: s.WorkerCluster, WorkerPodUID: types.UID(s.WorkerPodUID), WorkerWorkloadUID: types.UID(s.WorkerWorkloadUID),
+	}
+	if s.PodName != "" || s.PodUID != "" {
+		h.Primary = executionpod.Ref(s.PodName, types.UID(s.PodUID))
+	}
+	return h
 }
+
+func reservePrimary(run *milosv1.WorkflowRun, name string, s *milosv1.NodeStatus) {
+	// The v1 API stores only the name until the backend binds the UID.
+	s.PodName = executionKey(run, name, *s).Name()
+}
+
 func applyHandle(s *milosv1.NodeStatus, h execution.Handle) {
-	s.PodName, s.PodUID = h.PodName, string(h.PodUID)
+	s.PodName, s.PodUID = h.Primary.Name, string(h.Primary.UID)
 	s.WorkloadName, s.WorkloadUID = h.WorkloadName, string(h.WorkloadUID)
 	s.PodGroupUID = string(h.PodGroupUID)
 	s.WorkerCluster, s.WorkerPodUID, s.WorkerWorkloadUID = h.WorkerCluster, string(h.WorkerPodUID), string(h.WorkerWorkloadUID)
@@ -188,7 +215,7 @@ func executionDigest(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status mil
 		Definition string
 		Resolved   string
 		Key        execution.Key
-	}{run.Status.DefinitionDigest, run.Status.ResolvedTasks[node.Name].Digest, execution.Key{WorkflowUID: run.UID, NodeID: node.Name, Attempt: status.Attempt, DispatchGeneration: status.DispatchGeneration}})
+	}{run.Status.DefinitionDigest, run.Status.ResolvedTasks[node.Name].Digest, executionKey(run, node.Name, status)})
 }
 
 // ValidateDefinition applies the same execution validation used by reconciliation.
