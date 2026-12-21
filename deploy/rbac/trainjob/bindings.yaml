@@ -1,0 +1,36 @@
+# Install only in the execution namespace when enabling the TrainJob backend.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: milos-trainjob
+  namespace: default
+rules:
+  - apiGroups: ["trainer.kubeflow.org"]
+    resources: ["trainjobs"]
+    verbs: ["get", "create", "delete"]
+  - apiGroups: ["trainer.kubeflow.org"]
+    resources: ["trainingruntimes"]
+    verbs: ["get"]
+  - apiGroups: ["jobset.x-k8s.io"]
+    resources: ["jobsets"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: milos-trainjob
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: milos-trainjob
+subjects:
+  - kind: ServiceAccount
+    name: milos-controller
+    namespace: default

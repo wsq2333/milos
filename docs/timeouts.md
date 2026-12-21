@@ -38,11 +38,17 @@ out one node, skips its successor and allows an independent node to complete.
   with the execution reservation before creating resources. It includes creation,
   admission, dispatch, scheduling, startup and execution. Waiting for dependencies
   or an available Milos parallelism slot does not consume this budget.
-- `runSeconds` starts at the identity-verified `main` container's `startedAt`, not
+- For Pod nodes, `runSeconds` starts at the identity-verified `main` container's `startedAt`, not
   Pod creation, admission, Pod phase Running, or readiness. For MultiKueue, only
   the worker Pod supplies this evidence. A terminated container's timestamps also
   work when Milos never observed its Running state. Missing timing evidence leaves
   the runtime timer unarmed; use a total timeout to bound such cases.
+- [TrainJob nodes](trainjob-execution.md) require a positive effective
+  `totalSeconds`. Their runtime starts at the earliest verified `node` container
+  start across workers, including terminated containers. Earlier evidence can
+  move the clock back. A group can be Running while workers still wait for
+  scheduling or startup. A verified terminal condition supplies its finish time.
+  Missing start evidence leaves the total deadline in force.
 - Values are integer seconds in `0..604800`. Defaults and overrides are immutable
   execution inputs. A timeout cannot be extended after submission.
 

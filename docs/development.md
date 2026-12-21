@@ -28,10 +28,16 @@ make generate manifests
 | `internal/pod` | Pod construction, owner references, digest and UID verification, shared Pod lifecycle |
 | `internal/backends/nativepod` | Idempotent local Pod creation, observation and deletion |
 | `internal/backends/scheduledpod` | Optional Kueue, MultiKueue and Volcano lifecycle adapters |
-| `internal/backends` | Configuration-based backend routing |
+| `internal/backends/trainjob` | Runtime checks, TrainJob lifecycle and verified worker summaries |
+| `internal/backends` | Workload and configuration-based backend routing |
 | `cmd/controller` | Scheme, manager, namespace scope, leader election, health checks and metrics |
 
-Each node runs one application container named `main`, with `restartPolicy: Never` and the configured scheduler (defaulting to `default-scheduler`). A workflow supports 1–128 nodes and parallelism of 1–128. Requests and limits, including device-plugin extended resources such as `nvidia.com/gpu`, are passed through; Milos does not discover devices or choose GPU models. Only `emptyDir` and PVC volumes are currently accepted. Service account token automount is disabled on execution Pods.
+Each Pod node runs one application container named `main`, with `restartPolicy: Never` and the configured scheduler (defaulting to `default-scheduler`). A workflow supports 1–128 nodes and parallelism of 1–128. Requests and limits, including device-plugin extended resources such as `nvidia.com/gpu`, are passed through; Milos does not discover devices or choose GPU models. Only `emptyDir` and PVC volumes are currently accepted. Service account token automount is disabled on execution Pods.
+
+The opt-in [TrainJob backend](trainjob-execution.md) accepts v2 WorkflowRuns
+with local Pod tasks and fixed-size PyTorch groups. Each group occupies a
+single parallelism slot. Worker Pods run a container named `node`.
+A disabled or incompatible runtime blocks the whole DAG before dispatch.
 
 Execution inputs are immutable. The default admission is `None`, placement is `Local`, and backend/contract are `native-pod`/`v1`. Optional Kueue, MultiKueue and Volcano modes are described in [scheduling integrations](scheduling-integrations.md). Unsupported combinations and nonzero `maxRetries` are rejected. A positive workflow timeout is measured from WorkflowRun creation, including waiting time; zero disables it. Node total/runtime budgets inherit workflow defaults and allow per-node overrides; see [timeouts and waiting diagnostics](timeouts.md). Queue references and worker membership are explicit immutable configuration; backend details stay outside the DAG planner.
 
@@ -84,6 +90,20 @@ make test-integration
 ```
 
 This starts an isolated API server and etcd using envtest, never the current kubeconfig. Kubernetes 1.36.0 binaries are downloaded into the operating system temporary directory under `milos-envtest` unless `KUBEBUILDER_ASSETS` points to existing binaries. Network access and permission to start local processes/listeners are required.
+
+To include the [mixed DAG example](../config/samples/trainjob.yaml), set
+both paths to CRD directories in local upstream source trees. The TrainJob test
+skips when either variable is absent.
+
+```sh
+MILOS_TRAINER_CRDS=/path/to/trainer-2.1.0/manifests/base/crds \
+MILOS_JOBSET_CRDS=/path/to/jobset-0.10.1/config/components/crd/bases \
+make test-integration
+```
+
+The test checks OpenAPI discovery, CRD validation, owner identity, the worker
+template and successor gating. It supplies the TrainJob terminal condition
+directly. No Trainer or JobSet controllers run in envtest.
 
 Tests cover CRD installation, immutable inputs, actual status-subresource writes and conflicts, and native Pod reconciliation against an API server. Unit tests cover deterministic planning, independent failure branches, parallelism reservations, create recovery, UID conflicts, missing resources, guarded collection, cancellation before handle persistence, workflow deadlines, and finalizer cleanup.
 

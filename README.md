@@ -6,7 +6,7 @@ English | [Chinese (Simplified)](README.zh-CN.md)
 
 Milos aims to improve scheduling and resource allocation for training and inference workflows: match stages to suitable resources, reduce queueing and idle capacity, and improve workflow completion time and resource efficiency.
 
-The current implementation executes finite Pod DAGs from native `WorkflowRun` resources, with dependency tracking, bounded parallelism, cancellation, workflow/node deadlines, node runtime limits, waiting diagnostics and restart recovery. Native Pods with `default-scheduler` are the default; Kueue, MultiKueue and Volcano integrations are optional and experimental. ML allocation policies, distributed training workloads and online inference support remain future work.
+Milos runs finite DAGs as native `WorkflowRun` resources. The default path uses Pods and `default-scheduler`. The experimental [TrainJob backend](docs/trainjob-execution.md) lets a DAG combine Pod tasks with fixed-size PyTorch training groups. Kueue, MultiKueue and Volcano are optional Pod integrations. ML allocation policies and online inference remain future work.
 
 > Prototype: unit and isolated API tests pass. Small CPU DAGs and cancellation have been validated with Kueue and Volcano in a shared cluster. GPU, MultiKueue and production-scale acceptance remain pending.
 
@@ -14,7 +14,8 @@ The current implementation executes finite Pod DAGs from native `WorkflowRun` re
 
 | Feature | Status | What it provides |
 | --- | --- | --- |
-| Workflow orchestration | Implemented | Finite Pod DAGs with dependency tracking and bounded parallelism |
+| Workflow orchestration | Implemented | Dependencies and bounded parallelism for finite DAGs |
+| [Distributed training](config/samples/trainjob.yaml) | Experimental, local v2 | One DAG slot and result per fixed-size PyTorch TrainJob |
 | Argo-style authoring | Implemented subset | Strict Milos YAML compiled into WorkflowRun; standard Argo import remains planned |
 | ResourceProfile catalog and constraints | Implemented, native/default | List profiles, inspect guidance and bounds, and enforce Pod selectors, tolerations and resource checks |
 | Restart-safe execution | Implemented | Persist execution decisions and identities before creating resources |
@@ -33,11 +34,13 @@ flowchart LR
     W["WorkflowRun<br/>Immutable spec + durable status"] <--> R["Reconciler<br/>Coordination and persistence"]
     R <--> P["DAG Planner<br/>Dependencies and parallelism"]
     W --> C["Workload Compiler<br/>Definition + resolved snapshot"]
-    C -->|Typed Pod input| R
+    C -->|Pod or TrainJob input| R
     R <--> B["Backend Router<br/>Ensure / Observe / Stop / Collect"]
     B --> N["NativePod<br/>Default local execution"]
     B --> S["ScheduledPod<br/>Optional integrations"]
     N --> K["Kubernetes Pods"]
+    B --> T["TrainJob"]
+    T --> J["Kubeflow Trainer + JobSet"] --> K
     S <--> Q["Kueue / MultiKueue / Volcano"]
     S --> K
     Q --> K
@@ -45,10 +48,10 @@ flowchart LR
 
 - **Workflow core:** the planner computes ready nodes without knowing queue or scheduler types. The reconciler persists execution intent before creation and terminal results before starting successors.
 - **Execution identity** — Only `Ensure` needs a [compiled workload](docs/workload-compilation.md). Observation and cleanup use the execution key and [primary resource reference](docs/execution-abstraction.md). For v1 the primary is the local or manager Pod.
-- **Execution layer:** backends share Pod identity and lifecycle helpers. Kueue owns admission, MultiKueue owns remote dispatch, and Volcano owns node scheduling. Milos observes worker resources directly before accepting remote results or confirming cleanup.
+- **Execution layer:** Pod backends share identity and lifecycle helpers. Kueue owns admission, MultiKueue owns remote dispatch, and Volcano owns node scheduling. Milos observes worker resources directly before accepting remote results or confirming cleanup.
 - **Persistent state:** `WorkflowRun.spec` stores immutable inputs; `status` stores node results and resource identities. Kubernetes APIs hold active state; no external database is required.
 
-Supported combinations are native/default, native/Volcano, Kueue/default, Kueue/Volcano and MultiKueue/default. Each node currently represents one Pod; MultiKueue/Volcano and multi-Pod gangs are unsupported. Automatic retries and result collection are not enabled, and cross-cluster exactly-once execution is not guaranteed.
+**v1** supports one Pod per node with native/default, native/Volcano, Kueue/default, Kueue/Volcano or MultiKueue/default. **v2** derives the backend per node and supports only local default scheduling without queue admission. See the [mixed DAG](config/samples/trainjob.yaml) and [operator setup](docs/trainjob-execution.md). Gang scheduling, automatic retries and automatic collection are unavailable. Cross-cluster exactly-once execution is not guaranteed.
 
 ## Code structure
 
@@ -64,12 +67,13 @@ milos/
 │   ├── resources/           # Profile validation, resolution and snapshot digests
 │   ├── workflow/            # Pure DAG validation and planner
 │   ├── controller/          # Reconciliation, durable decisions and node timeouts
-│   ├── workload/            # Typed workload compilation (Pod in v1)
+│   ├── workload/            # Typed Pod and TrainJob compilation
 │   ├── execution/           # Execution keys, primary references and lifecycle
 │   ├── backends/
 │   │   ├── router.go        # Select the execution path
 │   │   ├── nativepod/       # Default local Pod backend
-│   │   └── scheduledpod/    # Kueue, MultiKueue and Volcano adapters
+│   │   ├── scheduledpod/    # Kueue, MultiKueue and Volcano adapters
+│   │   └── trainjob/        # Local Kubeflow Trainer lifecycle and worker evidence
 │   └── pod/                 # Shared Pod lifecycle, identity and ownership checks
 ├── config/
 │   ├── crd/                # Generated CRD schemas and Kustomize entrypoint
@@ -112,7 +116,7 @@ kubectl --context YOUR_CONTEXT create --validate=strict -f /tmp/workflowrun.yaml
 
 See the [authoring example](examples/milos/profile-workflow.yaml), [ResourceProfile example](examples/milos/resourceprofile.yaml), and [usage and supported contract](docs/profile-authoring.md). Platform profiles enforce exact node selectors, scheduling tolerations and resource bounds. The controller persists resolution and execution decisions before Pod creation; restarts and profile deletion do not change an accepted execution. Omitted requirements preserve the legacy path.
 
-This first slice supports local native Pods/default-scheduler only. Standard Argo import, parameters, task type/priority/duration extensions, distributed execution, and profile-aware Kueue/Volcano integration remain unsupported and are rejected. The broader [extension design](docs/milos-extensions.md) remains the roadmap. Unit and isolated API coverage do not establish real GPU placement or performance.
+This first slice supports local native Pods/default-scheduler only. Standard Argo import, parameters, task type/priority/duration extensions, TrainJob authoring, and profile-aware Kueue/Volcano integration remain unsupported and are rejected. The broader [extension design](docs/milos-extensions.md) remains the roadmap. Unit and isolated API coverage do not establish real GPU placement or performance.
 
 ### ResourceProfile catalog
 
@@ -151,7 +155,7 @@ The topology path remains **local Kueue TAS → MultiKueue with worker-side TAS/
 - [x] **Add node timeout controls:** total and main-container runtime budgets, per-node overrides and visible waiting reasons. Covered by unit and isolated API tests; live acceptance remains pending.
 - [x] **Add native ResourceProfiles and catalog discovery:** strict Milos authoring, durable native/default decisions, enforced selectors/resource bounds and profile list/describe. Hardware observations and real GPU placement remain unverified.
 - [x] **Generalize execution identity.** Typed creation inputs and primary resource references preserve the v1 Pod API and existing scheduling paths.
-- [ ] **Add [TrainJob](docs/trainjob-execution.md).** Run fixed-size distributed training as one DAG node alongside existing Pod nodes.
+- [x] **Add the experimental [TrainJob backend](docs/trainjob-execution.md).** Mixed DAGs and restart recovery have isolated test coverage. Live multi-GPU rendezvous, failure and cleanup validation remain pending.
 - [ ] **H1 — Reuse device inventory:** read-only Node/ResourceSlice catalog, trusted supplemental facts and hierarchical views; no duplicate device database.
 - [ ] **H2 — Add DRA-backed native profiles:** approved claim templates, immutable policy contracts, claim identity/cleanup and restart safety; preserve existing profiles.
 - [ ] **H3 — Integrate Kueue DRA and TAS:** quota mapping, device-feasibility checks, authorized priority and waiting diagnostics; validate Volcano separately.

@@ -1,4 +1,4 @@
-# Execution abstraction: native Pods and optional scheduling integrations
+# Execution abstraction for Pods and TrainJobs
 
 See [planned Milos workflow extensions](milos-extensions.md) for the proposed authoring format, ResourceProfile, task requirements and durable execution decisions. A narrower [native profile path](profile-authoring.md) is implemented; the remaining extensions and profile-aware scheduler integrations are future work.
 
@@ -8,17 +8,18 @@ Status: target design with a native Pod core and experimental optional schedulin
 
 The workflow core needs to know whether a node can start, whether its current execution has finished, and whether it can retry. It should not need to understand Workload, AdmissionCheck, or PodGroup.
 
-Define an internal `ExecutionBackend` between Workflow Reconciler and Kubernetes operations. The interface covers creation, observation, stopping, and resource collection after results are retained, rather than wrapping only `CreatePod()`. The initial execution unit remains a Pod; do not design a universal execution language for VMs, Jobs, or arbitrary resources before they are needed.
+The internal `ExecutionBackend` separates workflow decisions from Kubernetes operations. Each node owns one primary resource. A Pod represents a single task. A local [TrainJob](trainjob-execution.md) represents an entire PyTorch group.
 
 ```mermaid
 flowchart TD
     I[Argo subset import] --> D[Immutable definition and execution snapshot]
     D --> R[Workflow Reconciler]
-    D --> C[Pure Pod compiler]
+    D --> C[Typed workload compiler]
     C -->|Typed input for Ensure| R
     P[Pure DAG Planner] <--> R
     R --> B[ExecutionBackend lifecycle interface]
-    B --> N[NativePodBackend / first release]
+    B --> N[NativePodBackend]
+    B --> T[TrainJob backend] --> J[Trainer and JobSet]
     N --> K[Local Pod + default-scheduler]
     B --> Q[Kueue Pod lifecycle]
     B --> M[MultiKueue Pod lifecycle]
@@ -38,8 +39,9 @@ resolved-task snapshot. It returns an independently owned PodSpec without API
 reads, status writes, or dependency decisions. The controller validates and
 persists inputs and execution intent, then supplies identity and the compiled
 spec to the backend. Backends retain scheduling decorations and auxiliary-resource
-lifecycle. This remains a single-Pod contract; it does not implement DRA or a
-generic Job compiler.
+lifecycle. For a v2 training node, `CompileTrainJob` builds a typed input with
+worker counts, the runtime identity and only the referenced volumes. The
+adapter translates it into a Trainer object. The planner sees one node.
 
 ## 2. Three dimensions with validated combinations
 
@@ -105,7 +107,9 @@ The [controller adapters](../internal/controller/definition.go) translate these
 fields in both directions. A reserved name has no UID until binding. For
 MultiKueue, the primary remains the manager Pod even when a worker supplies
 the terminal result. No new fields are written into existing v1 runs.
-The [TrainJob design](trainjob-execution.md) describes the next workload type.
+A v2 training node stores the TrainJob reference in `primary`, the runtime
+snapshot in `trainingRuntime` and aggregate counts in `workers`. Pod nodes
+keep their existing fields in both versions.
 
 ## 4. Minimal lifecycle interface
 
@@ -124,7 +128,7 @@ Stop and Collect are separate because cancellation must stop running execution e
 
 `execution.Request` carries the key, immutable configuration, namespace,
 owner and digest. Only `Ensure` needs `Request.Workload`. Its v1 payload is a
-PodSpec. Both Pod adapters reject an empty input before creating resources.
+PodSpec. The router requires exactly one typed input matching the selected backend.
 The DAG planner sees only normalized state.
 
 `execution.Handle` stores bounded resource associations. Reconciliation

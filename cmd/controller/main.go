@@ -9,9 +9,13 @@ import (
 	"github.com/wsq2333/milos/internal/backends"
 	"github.com/wsq2333/milos/internal/backends/nativepod"
 	"github.com/wsq2333/milos/internal/backends/scheduledpod"
+	"github.com/wsq2333/milos/internal/backends/trainjob"
 	"github.com/wsq2333/milos/internal/controller"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/openapi3"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -23,6 +27,9 @@ func main() {
 	var namespace, metricsAddr, healthAddr string
 	var leaderElection bool
 	var integrations integrationOptions
+	flag.BoolVar(&integrations.trainJob, "enable-trainjob", false, "Enable local Kubeflow Trainer TrainJobs")
+	flag.StringVar(&integrations.trainRuntime, "trainjob-runtime", "", "Allowed namespaced TrainingRuntime name")
+	flag.Int64Var(&integrations.maxTrainGPUs, "trainjob-max-gpus", 0, "Maximum GPUs per TrainJob (required when enabled)")
 	flag.BoolVar(&integrations.kueue, "enable-kueue", false, "Enable Kueue v1beta2 admission integration")
 	flag.BoolVar(&integrations.volcano, "enable-volcano", false, "Enable Volcano v1beta1 single-Pod scheduling")
 	flag.BoolVar(&integrations.multikueue, "enable-multikueue", false, "Enable MultiKueue with worker-side observation")
@@ -80,6 +87,21 @@ func run(namespace, metricsAddr, healthAddr string, leaderElection bool, integra
 	}
 
 	reconciler := &controller.WorkflowRunReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Backend: backend}
+	if integrations.trainJob {
+		if len(validation.IsDNS1123Subdomain(integrations.trainRuntime)) != 0 || integrations.maxTrainGPUs < 1 {
+			return fmt.Errorf("--enable-trainjob requires --trainjob-runtime and positive --trainjob-max-gpus")
+		}
+		dc, err := discovery.NewDiscoveryClientForConfig(config)
+		if err != nil {
+			return err
+		}
+		if err := trainjob.CheckSchemas(openapi3.NewRoot(dc.OpenAPIV3())); err != nil {
+			return err
+		}
+		tj := &trainjob.Backend{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), RuntimeName: integrations.trainRuntime, MaxGPUs: integrations.maxTrainGPUs}
+		reconciler.TrainJobs = tj
+		backend.TrainJob = tj
+	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return err
 	}

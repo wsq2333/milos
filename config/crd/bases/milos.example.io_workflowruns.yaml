@@ -428,10 +428,34 @@ spec:
                               minimum: 0
                               type: integer
                           type: object
+                        trainJob:
+                          description: TrainJobSpec describes one fixed-size, homogeneous
+                            Torch group.
+                          properties:
+                            numNodes:
+                              format: int32
+                              minimum: 1
+                              type: integer
+                            numProcPerNode:
+                              format: int32
+                              minimum: 1
+                              type: integer
+                            runtimeRef:
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          required:
+                          - numNodes
+                          - numProcPerNode
+                          - runtimeRef
+                          type: object
                       required:
                       - container
                       - name
                       type: object
+                      x-kubernetes-validations:
+                      - message: TrainJob profiles are unsupported
+                        rule: '!has(self.trainJob) || !has(self.requirements)'
                     maxItems: 128
                     minItems: 1
                     type: array
@@ -2392,6 +2416,7 @@ spec:
                   contractVersion:
                     enum:
                     - v1
+                    - v2
                     type: string
                   placement:
                     properties:
@@ -2433,11 +2458,18 @@ spec:
                     type: object
                 required:
                 - admission
-                - backend
                 - contractVersion
                 - placement
                 - scheduler
                 type: object
+                x-kubernetes-validations:
+                - message: v1 requires backend and v2 omits it
+                  rule: (self.contractVersion == 'v1') == has(self.backend)
+                - message: v2 requires local default scheduling without admission
+                  rule: self.contractVersion != 'v2' || (self.admission.provider ==
+                    'None' && self.placement.provider == 'Local' && self.scheduler.name
+                    == 'default-scheduler' && !has(self.admission.queueRef) && !has(self.placement.workerClusters)
+                    && !has(self.placement.admissionCheck) && !has(self.scheduler.queueName))
               executionPolicy:
                 default:
                   maxRetries: 0
@@ -2503,6 +2535,9 @@ spec:
               rule: self.executionPolicy == oldSelf.executionPolicy
             - message: cancellation cannot be reversed
               rule: oldSelf.desiredState != 'Cancelled' || self.desiredState == 'Cancelled'
+            - message: trainJob requires execution contract v2
+              rule: self.execution.contractVersion == 'v2' || self.definition.nodes.all(n,
+                !has(n.trainJob))
           status:
             properties:
               conditions:
@@ -2621,6 +2656,23 @@ spec:
                       type: string
                     podUID:
                       type: string
+                    primary:
+                      description: Only training nodes use these fields. Pod nodes
+                        retain podName and podUID.
+                      properties:
+                        apiVersion:
+                          type: string
+                        kind:
+                          type: string
+                        name:
+                          type: string
+                        uid:
+                          type: string
+                      required:
+                      - apiVersion
+                      - kind
+                      - name
+                      type: object
                     reason:
                       type: string
                     stage:
@@ -2633,8 +2685,8 @@ spec:
                       format: date-time
                       type: string
                     startedAt:
-                      description: StartedAt comes from the identity-verified main
-                        container, including remote execution.
+                      description: StartedAt records the verified main container start
+                        or earliest observed trainer start.
                       format: date-time
                       type: string
                     stopReason:
@@ -2642,12 +2694,44 @@ spec:
                     stopRequestedAt:
                       format: date-time
                       type: string
+                    trainingRuntime:
+                      properties:
+                        compilerVersion:
+                          type: string
+                        digest:
+                          type: string
+                        specDigest:
+                          type: string
+                        uid:
+                          type: string
+                      required:
+                      - compilerVersion
+                      - digest
+                      - specDigest
+                      - uid
+                      type: object
                     workerCluster:
                       type: string
                     workerPodUID:
                       type: string
                     workerWorkloadUID:
                       type: string
+                    workers:
+                      properties:
+                        desired:
+                          format: int32
+                          type: integer
+                        ready:
+                          format: int32
+                          type: integer
+                        scheduled:
+                          format: int32
+                          type: integer
+                      required:
+                      - desired
+                      - ready
+                      - scheduled
+                      type: object
                     workloadName:
                       type: string
                     workloadUID:

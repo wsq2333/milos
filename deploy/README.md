@@ -4,6 +4,16 @@ This directory contains reviewable deployment configuration. **Shared-cluster de
 
 The default deployment reconciles WorkflowRuns in the `milos` namespace and uses the native Pod backend. Experimental overlays enable Kueue, Volcano or MultiKueue. They do not install or reconfigure those upstream components, provision GPUs, create queues, or replicate worker storage.
 
+## Optional local TrainJob backend
+
+The [operator guide](../docs/trainjob-execution.md#enable-training) covers the
+upstream controllers, versioned TrainingRuntime, per-group GPU cap and rollback.
+Add [rbac/trainjob](rbac/trainjob/kustomization.yaml) to your own Kustomization
+and verify the rendered namespace and ServiceAccount subject. Append the three
+training arguments from the guide to the controller. Base installations and
+scheduler overlays leave training disabled. The examples require separate
+application images and shared storage.
+
 ## Layout
 
 ```text

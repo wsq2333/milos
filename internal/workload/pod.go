@@ -9,7 +9,10 @@ import (
 )
 
 // Compile selects the typed input for Ensure. All v1 nodes run as Pods.
-func Compile(definition milosv1.WorkflowDefinition, node milosv1.NodeSpec, scheduler string, resolved *milosv1.ResolvedTask) execution.Workload {
+func Compile(definition milosv1.WorkflowDefinition, node milosv1.NodeSpec, scheduler string, resolved *milosv1.ResolvedTask, runtime *milosv1.TrainingRuntimeSnapshot) execution.Workload {
+	if node.TrainJob != nil {
+		return execution.Workload{TrainJob: CompileTrainJob(definition, node, runtime)}
+	}
 	spec := CompilePod(definition, node, scheduler, resolved)
 	return execution.Workload{Pod: &spec}
 }
