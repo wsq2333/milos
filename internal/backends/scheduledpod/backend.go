@@ -35,7 +35,10 @@ func (b *Backend) Ensure(ctx context.Context, r execution.Request, h execution.H
 	if err := b.validatePolicy(ctx, r); err != nil {
 		return execution.Update{}, err
 	}
-	if r.PodSpec.RestartPolicy != corev1.RestartPolicyNever || len(r.PodSpec.Containers) != 1 || len(r.PodSpec.InitContainers) != 0 || len(r.PodSpec.SchedulingGates) != 0 || r.PodSpec.SchedulerName != r.Configuration.Scheduler {
+	if err := executionpod.CheckPrimary(r.Key, h.Primary); err != nil {
+		return execution.Update{}, err
+	}
+	if !executionpod.ValidSpec(r.Workload.Pod, r.Configuration.Scheduler) {
 		return execution.Update{}, fmt.Errorf("unsupported Pod execution contract")
 	}
 	p := executionpod.Build(r)
@@ -114,7 +117,7 @@ func (b *Backend) Observe(ctx context.Context, r execution.Request, h execution.
 		p = nil
 	}
 	o := execution.Observation{Handle: h, Phase: "Unknown", Reason: "NotCreated", Admission: "NotRequired", Placement: "Local", Source: "LocalPod"}
-	if h.PodUID != "" {
+	if h.Primary.UID != "" {
 		o.Reason = "ResourceMissing"
 	}
 	if p != nil {
@@ -122,7 +125,7 @@ func (b *Backend) Observe(ctx context.Context, r execution.Request, h execution.
 		o.Handle = h
 	}
 	if r.Configuration.Scheduler == "volcano" {
-		group, err := get(ctx, b.Reader, PodGroupGVK, r.Namespace, executionpod.Name(r.Key))
+		group, err := get(ctx, b.Reader, PodGroupGVK, r.Namespace, r.Key.Name())
 		if err != nil && !apierrors.IsNotFound(err) {
 			return o, err
 		}
@@ -255,7 +258,7 @@ func (b *Backend) Stop(ctx context.Context, r execution.Request, h execution.Han
 		}
 	}
 	if r.Configuration.Scheduler == "volcano" {
-		g, err := get(ctx, b.Reader, PodGroupGVK, r.Namespace, executionpod.Name(r.Key))
+		g, err := get(ctx, b.Reader, PodGroupGVK, r.Namespace, r.Key.Name())
 		if err != nil && !apierrors.IsNotFound(err) {
 			return execution.Update{}, err
 		}
@@ -274,7 +277,7 @@ func (b *Backend) Stop(ctx context.Context, r execution.Request, h execution.Han
 }
 
 func (b *Backend) Collect(ctx context.Context, r execution.Request, h execution.Handle, ack execution.ResultAck) (execution.Update, error) {
-	if ack.Key != r.Key || ack.PodUID == "" || ack.PodUID != h.PodUID || (ack.Phase != "Succeeded" && ack.Phase != "Failed") {
+	if !ack.Confirms(r.Key, h) {
 		return execution.Update{}, execution.ErrResultUnconfirmed
 	}
 	if remote(r) {

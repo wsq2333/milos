@@ -38,6 +38,11 @@ type Configuration struct {
 	WorkerClusters []string
 }
 
+// Workload holds the typed input for Ensure. Pod is the only v1 payload.
+type Workload struct {
+	Pod *corev1.PodSpec
+}
+
 type Request struct {
 	Configuration   Configuration
 	Key             Key
@@ -45,20 +50,28 @@ type Request struct {
 	WorkflowName    string
 	OwnerAPIVersion string
 	Digest          string
-	PodSpec         corev1.PodSpec
+	Workload        Workload
+}
+
+// ResourceRef identifies the primary object in the request namespace.
+// The name is reserved before creation. UID is bound after verification.
+type ResourceRef struct {
+	APIVersion string
+	Kind       string
+	Name       string
+	UID        types.UID
 }
 
 // Handle is persisted by the coordinator; it contains no live API objects.
 // Optional fields bind admission, scheduling and remote execution resources.
 type Handle struct {
+	Primary           ResourceRef
 	WorkloadName      string
 	WorkloadUID       types.UID
 	PodGroupUID       types.UID
 	WorkerCluster     string
 	WorkerPodUID      types.UID
 	WorkerWorkloadUID types.UID
-	PodName           string
-	PodUID            types.UID
 }
 
 type Observation struct {
@@ -84,9 +97,17 @@ type Update struct {
 
 // ResultAck is constructed only after the result has been committed to status.
 type ResultAck struct {
-	Key    Key
-	PodUID types.UID
-	Phase  string
+	Key     Key
+	Primary ResourceRef
+	Phase   string
+}
+
+// Confirms binds a terminal result to the exact execution and primary object.
+// Backends still verify live terminal evidence and any remote associations.
+func (a ResultAck) Confirms(key Key, h Handle) bool {
+	return a.Key == key && a.Primary == h.Primary &&
+		a.Primary.APIVersion != "" && a.Primary.Kind != "" && a.Primary.Name != "" && a.Primary.UID != "" &&
+		(a.Phase == "Succeeded" || a.Phase == "Failed")
 }
 
 type Backend interface {
