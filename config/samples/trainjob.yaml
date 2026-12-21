@@ -1,0 +1,47 @@
+# Replace the application image and the shared PVC before submitting.
+apiVersion: milos.example.io/v1alpha1
+kind: WorkflowRun
+metadata:
+  name: train-and-evaluate
+spec:
+  execution:
+    contractVersion: v2
+    admission: {provider: None}
+    placement: {provider: Local}
+    scheduler: {name: default-scheduler}
+  definition:
+    volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: training-rwx}
+    nodes:
+      - name: prepare
+        container:
+          image: busybox:1.37.0
+          command: ["mkdir", "-p", "/data/output"]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      - name: train
+        dependencies: [prepare]
+        trainJob:
+          runtimeRef: torch-ddp-v1
+          numNodes: 2
+          numProcPerNode: 8
+        timeouts: {totalSeconds: 14400, runSeconds: 10800}
+        container:
+          image: example.invalid/training:v1
+          command: ["torchrun"]
+          args: ["train.py", "--output", "/data/output"]
+          env:
+            - {name: OMP_NUM_THREADS, value: "2"}
+          resources:
+            requests: {nvidia.com/gpu: "8"}
+            limits: {nvidia.com/gpu: "8"}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      - name: evaluate
+        dependencies: [train]
+        container:
+          image: example.invalid/training:v1
+          command: ["python", "evaluate.py", "/data/output"]
+          volumeMounts:
+            - {name: data, mountPath: /data, readOnly: true}

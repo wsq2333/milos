@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	milosv1 "github.com/wsq2333/milos/api/v1alpha1"
+	"github.com/wsq2333/milos/internal/backends/trainjob"
 	"github.com/wsq2333/milos/internal/execution"
 	executionpod "github.com/wsq2333/milos/internal/pod"
 	"github.com/wsq2333/milos/internal/resources"
@@ -21,17 +22,27 @@ import (
 // prepare validates the supported contract before any backend operation.
 func prepare(run *milosv1.WorkflowRun) ([]workflow.Node, string, error) {
 	s := &run.Spec
-	if s.Execution.ContractVersion != "v1" {
+	cfg := configuration(s.Execution)
+	switch s.Execution.ContractVersion {
+	case "v1":
+		if cfg.Backend == execution.TrainJobBackend {
+			return nil, "", fmt.Errorf("trainJob requires v2")
+		}
+	case "v2":
+		if s.Execution.Backend != "" || cfg.Scheduler != "default-scheduler" {
+			return nil, "", fmt.Errorf("v2 requires default-scheduler and no explicit backend")
+		}
+	default:
 		return nil, "", fmt.Errorf("unsupported execution contract version")
 	}
-	if err := execution.ValidateConfiguration(configuration(s.Execution)); err != nil {
+	if err := execution.ValidateConfiguration(cfg); err != nil {
 		return nil, "", err
 	}
 	expectedAdmission, expectedPlacement := "None", "Local"
-	if s.Execution.Backend != execution.NativeBackend {
+	if cfg.Backend != execution.NativeBackend {
 		expectedAdmission = "Kueue"
 	}
-	if s.Execution.Backend == execution.MultiKueueBackend {
+	if cfg.Backend == execution.MultiKueueBackend {
 		expectedPlacement = "MultiKueue"
 	}
 	if s.Execution.Admission.Provider != expectedAdmission || s.Execution.Placement.Provider != expectedPlacement {
@@ -79,12 +90,21 @@ func prepare(run *milosv1.WorkflowRun) ([]workflow.Node, string, error) {
 		if len(validation.IsDNS1123Label(n.Name)) != 0 {
 			return nil, "", fmt.Errorf("invalid node name %q", n.Name)
 		}
+		if n.TrainJob != nil {
+			total, _ := nodeTimeouts(s.ExecutionPolicy.NodeTimeouts, n.Timeouts)
+			if s.Execution.ContractVersion != "v2" || total <= 0 {
+				return nil, "", fmt.Errorf("node %q: trainJob requires v2 and a positive total timeout", n.Name)
+			}
+			if err := workload.ValidateTrainJob(s.Definition, n); err != nil {
+				return nil, "", fmt.Errorf("node %q: %w", n.Name, err)
+			}
+		}
 		if n.Requirements != nil {
 			name := n.Requirements.ProfileRef.Name
 			if name == "" || len(validation.IsDNS1123Subdomain(name)) != 0 {
 				return nil, "", fmt.Errorf("node %q: invalid requirements.profileRef.name", n.Name)
 			}
-			if s.Execution.Backend != "native-pod" || s.Execution.Scheduler.Name != "default-scheduler" {
+			if cfg.Backend != execution.NativeBackend || s.Execution.Scheduler.Name != "default-scheduler" {
 				return nil, "", fmt.Errorf("profiles currently require native-pod/default-scheduler")
 			}
 		}
@@ -161,11 +181,15 @@ func executionKey(run *milosv1.WorkflowRun, name string, s milosv1.NodeStatus) e
 // profile decision remains authoritative even if its snapshot is lost.
 func identityRequest(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status milosv1.NodeStatus) execution.Request {
 	digest := run.Status.DefinitionDigest
-	if node.Requirements != nil && status.Decision != nil {
+	cfg := configuration(run.Spec.Execution)
+	if node.TrainJob != nil {
+		cfg.Backend = execution.TrainJobBackend
+	}
+	if (node.Requirements != nil || node.TrainJob != nil) && status.Decision != nil {
 		digest = status.Decision.ExecutionDigest
 	}
 	return execution.Request{
-		Configuration: configuration(run.Spec.Execution),
+		Configuration: cfg,
 		Key:           executionKey(run, node.Name, status),
 		Namespace:     run.Namespace, WorkflowName: run.Name, OwnerAPIVersion: milosv1.GroupVersion.String(), Digest: digest,
 	}
@@ -178,11 +202,14 @@ func ensureRequest(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status milos
 	if snap, ok := run.Status.ResolvedTasks[node.Name]; ok && node.Requirements != nil {
 		resolved = &snap
 	}
-	req.Workload = workload.Compile(run.Spec.Definition, node, req.Configuration.Scheduler, resolved)
+	req.Workload = workload.Compile(run.Spec.Definition, node, req.Configuration.Scheduler, resolved, status.TrainingRuntime)
 	return req
 }
 
 func configuration(c milosv1.ExecutionConfig) execution.Configuration {
+	if c.ContractVersion == "v2" && c.Backend == "" {
+		c.Backend = execution.NativeBackend
+	}
 	return execution.Configuration{Backend: c.Backend, Scheduler: c.Scheduler.Name, QueueName: c.Admission.QueueRef, VolcanoQueue: c.Scheduler.QueueName, AdmissionCheck: c.Placement.AdmissionCheck, WorkerClusters: c.Placement.WorkerClusters}
 }
 
@@ -192,30 +219,44 @@ func executionHandle(s milosv1.NodeStatus) execution.Handle {
 		WorkloadName: s.WorkloadName, WorkloadUID: types.UID(s.WorkloadUID), PodGroupUID: types.UID(s.PodGroupUID),
 		WorkerCluster: s.WorkerCluster, WorkerPodUID: types.UID(s.WorkerPodUID), WorkerWorkloadUID: types.UID(s.WorkerWorkloadUID),
 	}
-	if s.PodName != "" || s.PodUID != "" {
+	if p := s.Primary; p != nil {
+		h.Primary = execution.ResourceRef{APIVersion: p.APIVersion, Kind: p.Kind, Name: p.Name, UID: types.UID(p.UID)}
+	} else if s.PodName != "" || s.PodUID != "" {
 		h.Primary = executionpod.Ref(s.PodName, types.UID(s.PodUID))
 	}
 	return h
 }
 
 func reservePrimary(run *milosv1.WorkflowRun, name string, s *milosv1.NodeStatus) {
+	if s.TrainingRuntime != nil {
+		applyHandle(s, execution.Handle{Primary: trainjob.Ref(executionKey(run, name, *s))})
+		return
+	}
 	// The v1 API stores only the name until the backend binds the UID.
 	s.PodName = executionKey(run, name, *s).Name()
 }
 
 func applyHandle(s *milosv1.NodeStatus, h execution.Handle) {
-	s.PodName, s.PodUID = h.Primary.Name, string(h.Primary.UID)
+	if p := h.Primary; p.Kind == trainjob.GVK.Kind {
+		s.Primary = &milosv1.PrimaryResource{APIVersion: p.APIVersion, Kind: p.Kind, Name: p.Name, UID: string(p.UID)}
+	} else {
+		s.PodName, s.PodUID = p.Name, string(p.UID)
+	}
 	s.WorkloadName, s.WorkloadUID = h.WorkloadName, string(h.WorkloadUID)
 	s.PodGroupUID = string(h.PodGroupUID)
 	s.WorkerCluster, s.WorkerPodUID, s.WorkerWorkloadUID = h.WorkerCluster, string(h.WorkerPodUID), string(h.WorkerWorkloadUID)
 }
 
-func executionDigest(run *milosv1.WorkflowRun, node milosv1.NodeSpec, status milosv1.NodeStatus) string {
+func executionDigest(run *milosv1.WorkflowRun, name string, status milosv1.NodeStatus) string {
+	resolved := run.Status.ResolvedTasks[name].Digest
+	if status.TrainingRuntime != nil {
+		resolved = status.TrainingRuntime.Digest
+	}
 	return resources.Digest(struct {
 		Definition string
 		Resolved   string
 		Key        execution.Key
-	}{run.Status.DefinitionDigest, run.Status.ResolvedTasks[node.Name].Digest, executionKey(run, node.Name, status)})
+	}{run.Status.DefinitionDigest, resolved, executionKey(run, name, status)})
 }
 
 // ValidateDefinition applies the same execution validation used by reconciliation.

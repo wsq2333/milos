@@ -1,24 +1,42 @@
 # One DAG node per distributed training run
 
-Status: design approved on 2026-12-21. Implementation authorized for Phase 1 only. Baseline: `408b6e9` on `codex/resource-profile-catalog`.
-Related discussion: distributed PyTorch training and [workload compilation](workload-compilation.md).
-Estimated reading time: 7 minutes.
+Phase 2 implements an opt-in local backend for fixed-size PyTorch training.
+The default v1 Pod contract and the four [backend operations](execution-abstraction.md)
+remain unchanged. The examples use the existing WorkflowRun API group.
+The execution contract version changes inside the spec.
 
-## Phase 1 implementation
+## Enable training
 
-The [execution contract](execution-abstraction.md) now uses typed creation
-inputs and a primary object reference. Only Pods are supported. The v1
-API, status layout, identity hash, backend routes and permissions are unchanged.
-No migration is required in either direction. Only Ensure compiles a payload.
-Cancellation can use a committed profile decision after snapshot loss.
-New dispatch still requires a verified snapshot.
+1. Install [Kubeflow Trainer v2.1.0](https://github.com/kubeflow/trainer/tree/v2.1.0)
+   and [JobSet v0.10.1](https://github.com/kubernetes-sigs/jobset/tree/v0.10.1)
+   with their webhooks. These are the schema versions used in isolated tests.
+2. Upgrade the WorkflowRun CRD and all Milos controllers before allowing v2
+   submissions. In the execution namespace, install the versioned
+   [TrainingRuntime](../config/samples/trainingruntime.yaml) and the optional
+   [Role and binding](../deploy/rbac/trainjob/bindings.yaml). Set the Role and
+   RoleBinding namespaces and the controller ServiceAccount subject explicitly.
+   Restrict edits to runtimes and execution resources to trusted operators.
+3. Append these controller arguments to allow one runtime and up to 16 GPUs
+   **per TrainJob**. Parallel groups can consume more in aggregate. Use cluster
+   quotas for namespace limits.
 
-Race tests, vet and build passed on macOS and Linux on 2026-12-21.
-Isolated Kubernetes 1.36 API tests passed on macOS with Kueue v0.20.4
-and Volcano v1.14.6 schemas. They cover native execution, Kueue, Volcano, their combined
-path and simulated MultiKueue with separate manager and worker API servers.
-No cluster deployment was performed. The TrainJob adapter and all v2 examples
-below describe Phase 2 and are unavailable in this release.
+   ```text
+   --enable-trainjob
+   --trainjob-runtime=torch-ddp-v1
+   --trainjob-max-gpus=16
+   ```
+
+4. Adapt the [mixed WorkflowRun](../config/samples/trainjob.yaml). Replace both
+   application image references with an image containing torchrun, train.py and
+   evaluate.py. Provision a shared writable PVC and match the claim name.
+   Submit the WorkflowRun directly. The authoring CLI currently emits v1 only.
+
+With training disabled the controller skips Trainer discovery and needs no
+extra RBAC. Enabled controllers check required OpenAPI fields at startup.
+Checks do not verify controller versions, admission behavior or GPU capacity.
+Before rollback, block new v2 submissions and drain and remove existing v2 runs
+with the capable controller. Keep its permissions and upstream APIs until
+finalizer cleanup completes.
 
 ## Decision
 
@@ -49,10 +67,9 @@ flowchart TD
     T -->|Observation| C
 ```
 
-## Proposed user contract
+## WorkflowRun contract
 
-This is a direct WorkflowRun spec fragment. The same DAG can prepare data on
-CPU, train on multiple GPUs and evaluate on a single GPU.
+The following fragment uses CPU preparation, two training workers and a single GPU for evaluation.
 
 ```yaml
 spec:
@@ -98,18 +115,14 @@ spec:
   reserving any node. A separate version prevents older controllers from
   treating training as a single Pod. No new WorkflowRun API group or CRD.
 * **Fixed homogeneous Torch workers.** Require positive counts, one process per
-  requested GPU and equal integer GPU requests and limits per worker. Validate
-  checked aggregate demand against operator limits. Count worker Pods separately
-  from physical hosts. The default scheduler provides no Milos guarantee of
+  requested `nvidia.com/gpu` and equal integer GPU requests and limits per worker.
+  Milos checks `numNodes × numProcPerNode` against the per-group cap and
+  rejects other extended device resources. Worker counts refer to Pods.
+  They do not imply a specific number of physical hosts. The default scheduler provides no Milos guarantee of
   gang placement, distinct hosts or network locality. Require a total timeout
   for training to bound partial allocation.
 
-## Narrow internal changes
-
-At the design baseline, [request construction](../internal/controller/definition.go)
-always compiled a Pod, the [reconciler](../internal/controller/workflowrun_controller.go)
-checked `PodUID` before Ensure, and [ResultAck](../internal/execution/contract.go)
-acknowledged a Pod by UID.
+## Implementation boundaries
 
 | Boundary | Change |
 | --- | --- |
@@ -128,8 +141,10 @@ profile snapshots. No per-rank objects in WorkflowRun status.
 
 Target [Trainer v2.1.0 TrainJob fields](https://github.com/kubeflow/trainer/blob/v2.1.0/pkg/apis/trainer/v1alpha1/trainjob_types.go)
 (`trainer.kubeflow.org/v1alpha1`) with one allowlisted, namespaced
-TrainingRuntime per supported template. Pin the compatible JobSet version and
-verify the installed schema before enabling dispatch. Require a single trainer
+TrainingRuntime per controller. Use an indexed Job so torchrun receives
+worker ranks through the Job completion index. Keep JobSet DNS hostnames and publication of unready
+addresses enabled. Trainer derives the rendezvous address from the default
+JobSet subdomain. Require a single trainer
 role, no automatic group restarts, no early TTL and no service account token
 automount. Version runtime names and protect them against edits and replacement
 while referenced. A digest alone cannot freeze a live reference.
@@ -167,8 +182,11 @@ while referenced. A digest alone cannot freeze a live reference.
    successors. Missing or contradictory conditions cannot release them.
    A worker failure is diagnostic until Trainer reports the group outcome.
    `jobsStatus` counts Jobs. For worker evidence follow controller UIDs
-   through JobSet, Job and Pod. Use an execution label propagated to each
-   level for scoped lists and verify ownership independently. Report only
+   through JobSet, Job and Pod. The JobSet shares the TrainJob name.
+   Its single indexed Job runs the
+   workers. Scope Job and Pod lists by `jobset.sigs.k8s.io/jobset-name`.
+   Check the Milos training label on the JobSet and Pods and verify
+   ownership independently. Report only
    desired, scheduled and ready Pod counts plus one bounded blocker.
    Incomplete reads show unavailable diagnostics. Never infer training
    progress from readiness.
@@ -193,28 +211,19 @@ while referenced. A digest alone cannot freeze a live reference.
    Keep run deletion on the existing finalizer cleanup path. No new TTL,
    retries, checkpoint protocol or history store.
 
-## Delivery and acceptance
+## Verification
 
-1. Refactor request, identity and acknowledgements privately. Prove v1 replay,
-   Pod manifests, cancellation, auxiliary identities and digests unchanged.
-2. Add the v2 schema, validation, compiler, router and opt-in adapter. Test
-   mixed DAGs, unsupported combinations, uncertain Create, UID replacement,
-   controller restart, runtime drift, partial readiness, timeout races,
-   failed descendants, cancellation and blocked cleanup. Verify a 46 × 8
-   fixture still stores one bounded node summary. Run race tests, vet,
-   build and API-server schema tests.
-3. Gate with `--enable-trainjob` and separate namespace RBAC for TrainJob
-   get/create/delete, runtime get and descendant get/list. Reuse polling.
-   No Trainer discovery or permissions on default installations. Upgrade CRD
-   and all controllers before admitting v2. To roll back, block new v2
-   submissions and drain and remove v2 runs with the capable controller first.
-4. Later, with separate deployment authorization, verify 2 × 8 rendezvous,
-   16 distinct ranks, a collective operation, shared output, worker failure,
-   slow mount, cancellation and zero leaked descendants. Validate API load
-   at larger scale. Verify effective worker templates, label propagation
-   and cleanup after the root disappears before declaring a runtime supported.
-   No live behavior is claimed by fixture tests.
+[Unit and isolated API tests](development.md#api-integration-tests) cover
+v1 compatibility, v2 validation, the mixed DAG, runtime drift, uncertain creates,
+UID conflicts, restart, partial readiness, deadlines and blocked cleanup.
+A synthetic 46 × 8 group exercises the bounded worker summary. The API test
+uses upstream CRDs and supplies the terminal condition itself. It runs no
+Trainer or JobSet controller, scheduler or GPU workloads.
 
-**Remaining scope.** Phase 2 adds local fixed-size TrainJob execution.
-Defer CLI/Argo authoring,
-TrainJob queue integration, gang scheduling, MultiKueue, DRA and RayJob.
+Live acceptance remains pending. Verify 2 × 8 rendezvous, 16 distinct ranks,
+a collective operation, shared output, worker failure, slow mounts, cancellation
+and zero leaked descendants. Check the effective templates and labels, cleanup
+after root disappearance and API load at larger scale.
+
+TrainJob queue integration, gang scheduling, MultiKueue, DRA, RayJob and
+CLI or Argo authoring for training remain future work.

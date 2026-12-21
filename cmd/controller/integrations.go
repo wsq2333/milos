@@ -16,6 +16,9 @@ func (w *workerFlags) String() string         { return strings.Join(*w, ",") }
 func (w *workerFlags) Set(value string) error { *w = append(*w, value); return nil }
 
 type integrationOptions struct {
+	trainJob                   bool
+	trainRuntime               string
+	maxTrainGPUs               int64
 	kueue, volcano, multikueue bool
 	origin                     string
 	workers                    workerFlags
