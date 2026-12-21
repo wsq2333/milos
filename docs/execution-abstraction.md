@@ -14,6 +14,8 @@ Define an internal `ExecutionBackend` between Workflow Reconciler and Kubernetes
 flowchart TD
     I[Argo subset import] --> D[Immutable definition and execution snapshot]
     D --> R[Workflow Reconciler]
+    D --> C[Pure Pod compiler]
+    C -->|Typed input for Ensure| R
     P[Pure DAG Planner] <--> R
     R --> B[ExecutionBackend lifecycle interface]
     B --> N[NativePodBackend / first release]
@@ -28,6 +30,16 @@ flowchart TD
 ```
 
 `ExecutionBackend` is an in-process Go interface, not a new service, dynamic plugin system, or separate CRD. WorkflowRun.status remains the sole authoritative record of finalized node results.
+
+The implemented [workload compiler boundary](workload-compilation.md) separates
+base Pod construction from workflow control. `internal/workload.CompilePod` is a
+pure function of the immutable definition, node, scheduler, and optional persisted
+resolved-task snapshot. It returns an independently owned PodSpec without API
+reads, status writes, or dependency decisions. The controller validates and
+persists inputs and execution intent, then supplies identity and the compiled
+spec to the backend. Backends retain scheduling decorations and auxiliary-resource
+lifecycle. This remains a single-Pod contract; it does not implement DRA or a
+generic Job compiler.
 
 ## 2. Three dimensions with validated combinations
 
@@ -78,26 +90,26 @@ An ExecutionProfile CRD is unnecessary initially. Named profiles may be added la
 
 Retain the execution key `(Workflow UID, node ID, attempt, dispatchGeneration)`. Initially, dispatchGeneration is fixed at 0, with no automatic infrastructure redispatch. Each execution records its backend ID, contractVersion, stable resource names, and actual UIDs. Backend selection and template inputs both contribute to the execution digest.
 
-Use a common resource reference:
+The [implemented contract](../internal/execution/contract.go) separates
+the primary object from associated resources. The request supplies its
+namespace. The primary always lives on the control cluster.
 
-```text
-ResourceRef = clusterID + apiVersion + kind + namespace + name + UID + role
-```
+| Internal field | v1 status | Meaning |
+| --- | --- | --- |
+| `Handle.Primary` | `podName`, `podUID` | API version `v1`, kind `Pod`, deterministic name and observed UID |
+| `WorkloadName`, `WorkloadUID` | `workloadName`, `workloadUID` | Kueue admission object |
+| `PodGroupUID` | `podGroupUID` | Volcano scheduling group |
+| `WorkerCluster`, `WorkerPodUID`, `WorkerWorkloadUID` | Corresponding worker fields | Remote execution evidence |
 
-The `role` field distinguishes ControlPod, ExecutionPod, AdmissionWorkload, and SchedulerAuxiliary. In native mode, one Pod serves both control and execution roles without duplicating the resource. Leave unknown worker UIDs unset rather than substituting a manager UID. clusterID represents stable cluster identity; a renameable kubeconfig context alone is insufficient.
+The [controller adapters](../internal/controller/definition.go) translate these
+fields in both directions. A reserved name has no UID until binding. For
+MultiKueue, the primary remains the manager Pod even when a worker supplies
+the terminal result. No new fields are written into existing v1 runs.
+The [TrainJob design](trainjob-execution.md) describes the next workload type.
 
 ## 4. Minimal lifecycle interface
 
-The following interface is a draft; refine type details during prototyping:
-
-```go
-type ExecutionBackend interface {
-    Ensure(ctx context.Context, req ExecutionRequest, h ExecutionHandle) (BackendUpdate, error)
-    Observe(ctx context.Context, req ExecutionRequest, h ExecutionHandle) (Observation, error)
-    Stop(ctx context.Context, req ExecutionRequest, h ExecutionHandle) (BackendUpdate, error)
-    Collect(ctx context.Context, req ExecutionRequest, h ExecutionHandle, ack ResultAck) (BackendUpdate, error)
-}
-```
+The four operations share the same [Backend interface](../internal/execution/contract.go).
 
 Configuration validation and backend resolution belong in submission/startup resolvers, rather than repeating configuration discovery in every reconciliation. Method semantics are:
 
@@ -110,13 +122,22 @@ Configuration validation and backend resolution belong in submission/startup res
 
 Stop and Collect are separate because cancellation must stop running execution even without a success/failure result. Collection after natural completion must wait for result acknowledgement.
 
-`ExecutionRequest` contains the execution key, immutable configuration, bound single-Pod input, and control intent, not the entire workflow graph. Shared Pod builders may use Kubernetes Pod types, but planner inputs do not expose them.
+`execution.Request` carries the key, immutable configuration, namespace,
+owner and digest. Only `Ensure` needs `Request.Workload`. Its v1 payload is a
+PodSpec. Both Pod adapters reject an empty input before creating resources.
+The DAG planner sees only normalized state.
 
-`ExecutionHandle` is a bounded, serializable snapshot of identity and resource associations in status. It may be empty initially and must not contain clients, cached objects, or in-memory sessions. `BackendUpdate` returns discovered handle data, current progress, and a suggested recheck. If creation succeeds but persistence fails, the backend must rediscover resources by stable execution key; it cannot depend on its previous return value having been saved.
+`execution.Handle` stores bounded resource associations. Reconciliation
+after an uncertain create uses the same key and uncached identity checks.
+With no primary UID, Stop still looks up the reserved name. A missing
+profile snapshot blocks new dispatch. Cancellation and deletion can still
+use the recorded execution digest without recompiling the workload.
 
-Failed calls may return discovered references and diagnostics. The Reconciler persists partial results supported by evidence without treating temporary errors as terminal outcomes. Even with an empty handle, Stop must inspect the request's stable resource names for Pods that may have been created but not recorded. It cannot immediately report that no cleanup is necessary.
-
-The Reconciler constructs `ResultAck` only after confirming that the current execution result is committed to WorkflowRun.status. It binds the execution key, result digest, and resource UID. This is an internal protocol, not a user-submitted authorization token. Backends do not write WorkflowRun.status themselves.
+`ResultAck.Confirms` requires a matching key and complete primary reference
+including API version, kind, name and UID, plus a success or failure phase.
+Local collection also checks the observed phase if the Pod still exists.
+MultiKueue requires a bound worker Pod and checks remote cleanup separately.
+Automatic collection remains disabled. Only the reconciler writes run status.
 
 Every method is a bounded reconciliation step, not a blocking wait for task completion. Return network failures to the work queue for retry. Retrying the same temporarily failed operation is distinct from an application attempt retry.
 
@@ -200,6 +221,7 @@ Watches only map resources to workflows; mapping rules belong to backend startup
 internal/
 ├── workflow/                 # Pure DAG validation and planner
 ├── controller/               # Lifecycle coordination and durable state
+├── workload/                 # Pure base PodSpec compilation from persisted inputs
 ├── execution/                # Contract and configuration validation
 ├── backends/
 │   ├── router.go             # Select the execution path
@@ -208,7 +230,12 @@ internal/
 └── pod/                      # Shared lifecycle, builder and identity checks
 ```
 
-The dependency direction is `controller → execution contract ← backends`; the planner does not depend on backends. The startup entrypoint injects a router. Backends neither call the planner nor patch WorkflowRun status directly. Optional APIs are accessed structurally without importing upstream controllers.
+The dependency direction is `controller → execution contract ← backends`; the
+controller also calls the pure workload compiler. The compiler depends only on
+API data types, and the planner does not depend on backends or Kubernetes. The
+startup entrypoint injects a router. Backends neither call the planner nor patch
+WorkflowRun status directly. Optional APIs are accessed structurally without
+importing upstream controllers.
 
 ## 10. Staged validation
 

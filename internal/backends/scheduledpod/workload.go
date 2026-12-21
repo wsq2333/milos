@@ -30,8 +30,8 @@ func (b *Backend) workload(ctx context.Context, r execution.Request, h execution
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(WorkloadGVK.GroupVersion().WithKind("WorkloadList"))
 	options := []client.ListOption{client.InNamespace(r.Namespace)}
-	if h.PodUID != "" {
-		options = append(options, client.MatchingLabels{"kueue.x-k8s.io/job-uid": string(h.PodUID)})
+	if h.Primary.UID != "" {
+		options = append(options, client.MatchingLabels{"kueue.x-k8s.io/job-uid": string(h.Primary.UID)})
 	}
 	if err := b.Reader.List(ctx, list, options...); err != nil {
 		return nil, h, err
@@ -40,7 +40,7 @@ func (b *Backend) workload(ctx context.Context, r execution.Request, h execution
 	for i := range list.Items {
 		w := &list.Items[i]
 		owner := metav1.GetControllerOf(w)
-		if owner == nil || owner.APIVersion != "v1" || owner.Kind != "Pod" || owner.Name != executionpod.Name(r.Key) {
+		if owner == nil || owner.APIVersion != "v1" || owner.Kind != "Pod" || owner.Name != r.Key.Name() {
 			continue
 		}
 		if err := verifyWorkload(w, r, h); err != nil {
@@ -54,13 +54,13 @@ func (b *Backend) workload(ctx context.Context, r execution.Request, h execution
 	if found != nil {
 		h.WorkloadName, h.WorkloadUID = found.GetName(), found.GetUID()
 		// Recover a Pod UID even when Kueue deleted the Pod before Milos saved its handle.
-		h.PodName, h.PodUID = executionpod.Name(r.Key), metav1.GetControllerOf(found).UID
+		h.Primary = executionpod.Ref(r.Key.Name(), metav1.GetControllerOf(found).UID)
 	}
 	return found, h, nil
 }
 func verifyWorkload(w *unstructured.Unstructured, r execution.Request, h execution.Handle) error {
 	owner := metav1.GetControllerOf(w)
-	if owner == nil || owner.Kind != "Pod" || owner.APIVersion != "v1" || owner.Name != executionpod.Name(r.Key) || owner.UID == "" || (h.PodUID != "" && owner.UID != h.PodUID) || (h.WorkloadUID != "" && h.WorkloadUID != w.GetUID()) || field(w, "spec", "queueName") != r.Configuration.QueueName {
+	if owner == nil || owner.Kind != "Pod" || owner.APIVersion != "v1" || owner.Name != r.Key.Name() || owner.UID == "" || (h.Primary.UID != "" && owner.UID != h.Primary.UID) || (h.WorkloadUID != "" && h.WorkloadUID != w.GetUID()) || field(w, "spec", "queueName") != r.Configuration.QueueName {
 		return fmt.Errorf("%w: Kueue Workload", execution.ErrIdentityConflict)
 	}
 	return nil
