@@ -5,6 +5,11 @@ Approved by the user on 2026-11-28 for the scope below.
 Related discussion: extract the Pod construction boundary before adding DRA.
 Estimated reading time: 4 minutes.
 
+[Execution identity Phase 1](trainjob-execution.md) subsequently changed the
+request envelope. The original extraction below describes the earlier baseline.
+Today `workload.Compile` wraps the independently owned PodSpec in a typed
+creation input. Observation and cleanup use identity alone.
+
 ## Goal and baseline behavior
 
 Keep workflow progression independent of how a workload is constructed. This

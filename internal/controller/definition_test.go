@@ -8,6 +8,7 @@ import (
 	"github.com/wsq2333/milos/internal/execution"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestRequestPreservesExecutionEnvelope(t *testing.T) {
@@ -20,7 +21,7 @@ func TestRequestPreservesExecutionEnvelope(t *testing.T) {
 		{"plain ignores unrelated status", false, true, true, "definition-digest"},
 		{"profile", true, true, true, "execution-digest"},
 		{"before decision", true, true, false, "definition-digest"},
-		{"missing snapshot cleanup fallback", true, false, true, "definition-digest"},
+		{"missing snapshot retains decision", true, false, true, "execution-digest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := &v1.WorkflowRun{
@@ -44,17 +45,41 @@ func TestRequestPreservesExecutionEnvelope(t *testing.T) {
 				Configuration: execution.Configuration{Backend: "native-pod", Scheduler: "default-scheduler"},
 				Key:           execution.Key{WorkflowUID: "workflow-uid", NodeID: "train", Attempt: 2, DispatchGeneration: 3},
 				Namespace:     "research", WorkflowName: "training", OwnerAPIVersion: "milos.example.io/v1alpha1", Digest: tc.wantDigest,
-				PodSpec: corev1.PodSpec{
+				Workload: execution.Workload{Pod: &corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever, SchedulerName: "default-scheduler", AutomountServiceAccountToken: &automount,
 					Containers: []corev1.Container{{Name: "main", Image: "trainer:v1"}},
-				},
+				}},
 			}
 			if tc.requirements && tc.snapshot {
-				want.PodSpec.NodeSelector = map[string]string{"hardware.example/model": "large"}
+				want.Workload.Pod.NodeSelector = map[string]string{"hardware.example/model": "large"}
 			}
-			if got := request(run, node, status); !reflect.DeepEqual(got, want) {
+			if got := ensureRequest(run, node, status); !reflect.DeepEqual(got, want) {
 				t.Fatalf("request differs: got %#v, want %#v", got, want)
 			}
 		})
+	}
+}
+
+func TestV1StatusHandleRoundTrip(t *testing.T) {
+	for _, old := range []v1.NodeStatus{
+		{},
+		{PodUID: "legacy-uid"},
+		{PodName: "reserved", PodGroupUID: "group"},
+		{PodName: "manager", PodUID: "manager-uid", WorkloadName: "queue-workload", WorkloadUID: "queue-uid",
+			WorkerCluster: "worker", WorkerPodUID: "worker-pod", WorkerWorkloadUID: "worker-workload"},
+	} {
+		h := executionHandle(old)
+		var want execution.ResourceRef
+		if old.PodName != "" || old.PodUID != "" {
+			want = execution.ResourceRef{APIVersion: "v1", Kind: "Pod", Name: old.PodName, UID: types.UID(old.PodUID)}
+		}
+		if h.Primary != want {
+			t.Fatalf("wrong primary for legacy status: %+v", h)
+		}
+		var restored v1.NodeStatus
+		applyHandle(&restored, h)
+		if !reflect.DeepEqual(restored, old) {
+			t.Fatalf("v1 status changed: got %+v, want %+v", restored, old)
+		}
 	}
 }

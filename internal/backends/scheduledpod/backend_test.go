@@ -42,7 +42,7 @@ func fixture(t *testing.T) (*Backend, execution.Request) {
 	b := &Backend{Client: c, Reader: c, EnableKueue: true, EnableMultiKueue: true, EnableVolcano: true, Workers: map[string]client.Reader{}, Origin: "multikueue"}
 	r := execution.Request{Key: execution.Key{WorkflowUID: "run-uid", NodeID: "train"}, Namespace: "test", WorkflowName: "run", OwnerAPIVersion: "milos.example.io/v1alpha1", Digest: "digest",
 		Configuration: execution.Configuration{Backend: execution.KueueBackend, Scheduler: "default-scheduler", QueueName: "local"},
-		PodSpec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, SchedulerName: "default-scheduler", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+		Workload:      execution.Workload{Pod: &corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, SchedulerName: "default-scheduler", Containers: []corev1.Container{{Name: "main", Image: "test"}}}},
 	}
 	createObject(t, c, LocalQueueGVK, "test", "local", map[string]any{"clusterQueue": "cluster"})
 	createObject(t, c, ClusterQueueGVK, "", "cluster", map[string]any{})
@@ -66,7 +66,7 @@ func createManagerPod(t *testing.T, b *Backend, r execution.Request) (*corev1.Po
 		t.Fatal(err)
 	}
 	p := &corev1.Pod{}
-	if err := b.Client.Get(context.Background(), client.ObjectKey{Namespace: r.Namespace, Name: u.Handle.PodName}, p); err != nil {
+	if err := b.Client.Get(context.Background(), client.ObjectKey{Namespace: r.Namespace, Name: u.Handle.Primary.Name}, p); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.Spec.SchedulingGates) != 1 || p.Spec.SchedulingGates[0].Name != AdmissionGate {
@@ -184,7 +184,7 @@ func TestMissingWebhookFailsClosed(t *testing.T) {
 func TestVolcanoOwnsSinglePodGroupAndCleanup(t *testing.T) {
 	b, r := fixture(t)
 	r.Configuration = execution.Configuration{Backend: execution.NativeBackend, Scheduler: "volcano", VolcanoQueue: "batch"}
-	r.PodSpec.SchedulerName = "volcano"
+	r.Workload.Pod.SchedulerName = "volcano"
 	createObject(t, b.Client, VolcanoQueueGVK, "", "batch", map[string]any{})
 	ctx := context.Background()
 	u, err := b.Ensure(ctx, r, execution.Handle{})
@@ -196,7 +196,7 @@ func TestVolcanoOwnsSinglePodGroupAndCleanup(t *testing.T) {
 		t.Fatalf("Pod creation: %+v %v", u, err)
 	}
 	p := &corev1.Pod{}
-	if err := b.Client.Get(ctx, client.ObjectKey{Namespace: r.Namespace, Name: u.Handle.PodName}, p); err != nil {
+	if err := b.Client.Get(ctx, client.ObjectKey{Namespace: r.Namespace, Name: u.Handle.Primary.Name}, p); err != nil {
 		t.Fatal(err)
 	}
 	if p.Annotations[GroupAnnotation] != p.Name || p.Spec.SchedulerName != "volcano" {
@@ -221,9 +221,9 @@ func TestVolcanoOwnsSinglePodGroupAndCleanup(t *testing.T) {
 func TestVolcanoRejectsForeignGroup(t *testing.T) {
 	b, r := fixture(t)
 	r.Configuration = execution.Configuration{Backend: execution.NativeBackend, Scheduler: "volcano"}
-	r.PodSpec.SchedulerName = "volcano"
+	r.Workload.Pod.SchedulerName = "volcano"
 	createObject(t, b.Client, VolcanoQueueGVK, "", "default", map[string]any{})
-	createObject(t, b.Client, PodGroupGVK, r.Namespace, executionpod.Name(r.Key), map[string]any{"minMember": int64(1)})
+	createObject(t, b.Client, PodGroupGVK, r.Namespace, r.Key.Name(), map[string]any{"minMember": int64(1)})
 	if _, err := b.Ensure(context.Background(), r, execution.Handle{}); !errors.Is(err, execution.ErrIdentityConflict) {
 		t.Fatalf("foreign group adopted: %v", err)
 	}
@@ -420,7 +420,16 @@ func TestRemoteCollectUsesPersistedWorkerResultDespiteManagerLag(t *testing.T) {
 		t.Fatalf("worker result: %+v %v", o, err)
 	}
 	h = o.Handle
-	ack := execution.ResultAck{Key: r.Key, PodUID: h.PodUID, Phase: "Succeeded"}
+	if h.Primary != executionpod.Ref(p.Name, p.UID) || h.WorkerPodUID != rp.UID || h.WorkerPodUID == h.Primary.UID {
+		t.Fatalf("lost manager or worker identity: %+v", h)
+	}
+	ack := execution.ResultAck{Key: r.Key, Primary: h.Primary, Phase: "Succeeded"}
+	wrong := ack
+	wrong.Primary.UID = h.WorkerPodUID
+	if _, err := b.Collect(ctx, r, h, wrong); !errors.Is(err, execution.ErrResultUnconfirmed) {
+		t.Fatalf("worker UID acknowledged the manager primary: %v", err)
+	}
+	r.Workload = execution.Workload{}
 	u, err := b.Collect(ctx, r, h, ack)
 	if err != nil || u.Complete {
 		t.Fatalf("collection must start cleanup despite stale manager phase and wait for worker absence: %+v %v", u, err)
@@ -452,5 +461,43 @@ func TestRemoteTimingUsesWorkerAndWaitingStage(t *testing.T) {
 	o, err = b.Observe(ctx, r, h)
 	if err != nil || o.Source != "WorkerPod" || o.Stage != "Running" || o.StartedAt == nil || !o.StartedAt.Equal(started.Time) {
 		t.Fatalf("worker runtime not propagated: %+v %v", o, err)
+	}
+}
+
+func TestKueueOwnerRecoversPrimaryAfterPodLoss(t *testing.T) {
+	b, r := fixture(t)
+	ctx := context.Background()
+	p, h := createManagerPod(t, b, r)
+	w := createWorkload(t, b, r, p)
+	if err := b.Client.Delete(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate losing both Create responses before persisting either UID.
+	o, err := b.Observe(ctx, r, execution.Handle{})
+	if err != nil || o.Handle.Primary != h.Primary || o.Handle.WorkloadUID != w.GetUID() {
+		t.Fatalf("did not recover distinct primary and Workload: %+v %v", o, err)
+	}
+	if _, err := b.Ensure(ctx, r, o.Handle); !errors.Is(err, execution.ErrResourceMissing) {
+		t.Fatalf("recreated the missing bound Pod: %v", err)
+	}
+}
+
+func TestVolcanoRejectsInvalidRequestBeforeGroupCreation(t *testing.T) {
+	b, r := fixture(t)
+	ctx := context.Background()
+	r.Configuration = execution.Configuration{Backend: execution.NativeBackend, Scheduler: "volcano"}
+	r.Workload.Pod.SchedulerName = "volcano"
+	createObject(t, b.Client, VolcanoQueueGVK, "", "default", map[string]any{})
+	foreign := executionpod.Ref(r.Key.Name(), "")
+	foreign.APIVersion = "batch/v1"
+	if _, err := b.Ensure(ctx, r, execution.Handle{Primary: foreign}); !errors.Is(err, execution.ErrIdentityConflict) {
+		t.Fatalf("accepted wrong primary API version: %v", err)
+	}
+	r.Workload = execution.Workload{}
+	if _, err := b.Ensure(ctx, r, execution.Handle{}); err == nil {
+		t.Fatal("accepted missing workload")
+	}
+	if _, err := get(ctx, b.Reader, PodGroupGVK, r.Namespace, r.Key.Name()); !apierrors.IsNotFound(err) {
+		t.Fatalf("invalid request left a PodGroup: %v", err)
 	}
 }

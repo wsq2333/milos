@@ -22,7 +22,7 @@ func (b *Backend) lifecycle() *executionpod.Lifecycle {
 	return &executionpod.Lifecycle{Client: b.Client, Reader: b.Reader}
 }
 func (b *Backend) Ensure(ctx context.Context, r execution.Request, h execution.Handle) (execution.Update, error) {
-	if r.PodSpec.SchedulerName != corev1.DefaultSchedulerName || r.PodSpec.RestartPolicy != corev1.RestartPolicyNever || len(r.PodSpec.Containers) != 1 || len(r.PodSpec.InitContainers) != 0 || len(r.PodSpec.SchedulingGates) != 0 {
+	if !executionpod.ValidSpec(r.Workload.Pod, corev1.DefaultSchedulerName) {
 		return execution.Update{}, fmt.Errorf("native-pod requires one container, restartPolicy Never, default-scheduler, and no init containers or scheduling gates")
 	}
 	return b.lifecycle().Ensure(ctx, r, h, executionpod.Build(r))

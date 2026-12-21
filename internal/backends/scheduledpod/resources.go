@@ -70,7 +70,7 @@ func deleteObject(ctx context.Context, c client.Client, u client.Object) error {
 }
 func verifyGroup(g *unstructured.Unstructured, r execution.Request, h execution.Handle) error {
 	owner := metav1.GetControllerOf(g)
-	if g.GetName() != executionpod.Name(r.Key) || g.GetNamespace() != r.Namespace || owner == nil || owner.UID != r.Key.WorkflowUID || owner.Kind != "WorkflowRun" || owner.Name != r.WorkflowName || owner.APIVersion != r.OwnerAPIVersion || g.GetAnnotations()[executionpod.IdentityAnnotation] != executionpod.Identity(r.Key) || g.GetAnnotations()[executionpod.DigestAnnotation] != r.Digest || (h.PodGroupUID != "" && h.PodGroupUID != g.GetUID()) {
+	if g.GetName() != r.Key.Name() || g.GetNamespace() != r.Namespace || owner == nil || owner.UID != r.Key.WorkflowUID || owner.Kind != "WorkflowRun" || owner.Name != r.WorkflowName || owner.APIVersion != r.OwnerAPIVersion || g.GetAnnotations()[executionpod.IdentityAnnotation] != r.Key.Identity() || g.GetAnnotations()[executionpod.DigestAnnotation] != r.Digest || (h.PodGroupUID != "" && h.PodGroupUID != g.GetUID()) {
 		return fmt.Errorf("%w: Volcano PodGroup", execution.ErrIdentityConflict)
 	}
 	return nil

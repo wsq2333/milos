@@ -8,7 +8,6 @@ import (
 
 	milosv1 "github.com/wsq2333/milos/api/v1alpha1"
 	"github.com/wsq2333/milos/internal/execution"
-	executionpod "github.com/wsq2333/milos/internal/pod"
 	"github.com/wsq2333/milos/internal/resources"
 	"github.com/wsq2333/milos/internal/workflow"
 	corev1 "k8s.io/api/core/v1"
@@ -116,7 +115,7 @@ func (r *WorkflowRunReconciler) Reconcile(ctx context.Context, key ctrl.Request)
 			continue
 		}
 		if s.StopReason != "" {
-			update, stopErr := r.Backend.Stop(ctx, request(run, node, s), executionHandle(s))
+			update, stopErr := r.Backend.Stop(ctx, identityRequest(run, node, s), executionHandle(s))
 			if stopErr != nil {
 				s.Message = diagnostic(stopErr.Error())
 			} else {
@@ -131,7 +130,7 @@ func (r *WorkflowRunReconciler) Reconcile(ctx context.Context, key ctrl.Request)
 			run.Status.Nodes[node.Name] = s
 			continue
 		}
-		observation, observeErr := r.Backend.Observe(ctx, request(run, node, s), executionHandle(s))
+		observation, observeErr := r.Backend.Observe(ctx, identityRequest(run, node, s), executionHandle(s))
 		if observeErr != nil {
 			setStage(&s, "ObservationUnavailable", r.now())
 			s.Reason, s.Message = "ObservationError", diagnostic(observeErr.Error())
@@ -203,7 +202,7 @@ func (r *WorkflowRunReconciler) Reconcile(ctx context.Context, key ctrl.Request)
 		s.ExecutionIntentRecorded = true
 		s.IntentRecordedAt = timestamp(r.now())
 		setStage(&s, "Creating", r.now())
-		s.PodName = executionpod.Name(execution.Key{WorkflowUID: run.UID, NodeID: name, Attempt: s.Attempt, DispatchGeneration: s.DispatchGeneration})
+		reservePrimary(run, name, &s)
 		run.Status.Nodes[name] = s
 	}
 	for _, node := range run.Spec.Definition.Nodes {
@@ -228,10 +227,11 @@ func (r *WorkflowRunReconciler) Reconcile(ctx context.Context, key ctrl.Request)
 	}
 	for _, node := range run.Spec.Definition.Nodes {
 		s := run.Status.Nodes[node.Name]
-		if !s.ExecutionIntentRecorded || s.PodUID != "" || s.StopReason != "" || workflow.Terminal(workflow.Phase(s.Phase)) {
+		handle := executionHandle(s)
+		if !s.ExecutionIntentRecorded || handle.Primary.UID != "" || s.StopReason != "" || workflow.Terminal(workflow.Phase(s.Phase)) {
 			continue
 		}
-		update, err := r.Backend.Ensure(ctx, request(run, node, s), executionHandle(s))
+		update, err := r.Backend.Ensure(ctx, ensureRequest(run, node, s), handle)
 		if err != nil {
 			s.Reason, s.Message = "CreationError", diagnostic(err.Error())
 			run.Status.Nodes[node.Name] = s
@@ -285,7 +285,7 @@ func (r *WorkflowRunReconciler) stop(ctx context.Context, run *milosv1.WorkflowR
 			continue
 		}
 		if s.ExecutionIntentRecorded {
-			update, err := r.Backend.Stop(ctx, request(run, node, s), executionHandle(s))
+			update, err := r.Backend.Stop(ctx, identityRequest(run, node, s), executionHandle(s))
 			if err != nil {
 				return ctrl.Result{}, err
 			}
