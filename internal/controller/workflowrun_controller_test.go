@@ -8,6 +8,7 @@ import (
 
 	milosv1 "github.com/wsq2333/milos/api/v1alpha1"
 	"github.com/wsq2333/milos/internal/backends/nativepod"
+	"github.com/wsq2333/milos/internal/backends/trainjob"
 	"github.com/wsq2333/milos/internal/execution"
 	"github.com/wsq2333/milos/internal/workflow"
 	corev1 "k8s.io/api/core/v1"
@@ -22,12 +23,13 @@ import (
 )
 
 type harness struct {
-	t       *testing.T
-	ctx     context.Context
-	c       client.Client
-	key     client.ObjectKey
-	now     time.Time
-	backend execution.Backend
+	t         *testing.T
+	ctx       context.Context
+	c         client.Client
+	key       client.ObjectKey
+	now       time.Time
+	backend   execution.Backend
+	trainJobs *trainjob.Backend
 }
 
 func newHarness(t *testing.T) *harness {
@@ -74,7 +76,7 @@ func (h *harness) reconciler() *WorkflowRunReconciler {
 	if b == nil {
 		b = &nativepod.Backend{Client: h.c, Reader: h.c}
 	}
-	return &WorkflowRunReconciler{Client: h.c, Reader: h.c, Backend: b, Now: func() time.Time { return h.now }}
+	return &WorkflowRunReconciler{Client: h.c, Reader: h.c, Backend: b, TrainJobs: h.trainJobs, Now: func() time.Time { return h.now }}
 }
 func (h *harness) run() *milosv1.WorkflowRun {
 	h.t.Helper()

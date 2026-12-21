@@ -10,7 +10,10 @@ Status: target design with a native Pod core and experimental optional schedulin
 
 Milos targets machine learning training and inference on heterogeneous CPU/GPU Kubernetes clusters, with the long-term goal of improving workflow scheduling and resource allocation. This document defines the initial execution core supporting that goal. API fields, scale limits, and failure-handling details still require prototype validation.
 
-The default path uses native Pods with default-scheduler in one cluster. Experimental Kueue, MultiKueue and Volcano adapters are optional dependencies; planned retry and fencing semantics below are not all implemented. See the [execution abstraction](execution-abstraction.md) for interfaces, configuration, and staged delivery.
+The default path uses native Pods with default-scheduler in one cluster.
+The optional [TrainJob backend](trainjob-execution.md) adds fixed-size
+PyTorch groups to local v2 workflows. The planner counts a group as one node.
+The Pod-specific lifecycle below describes v1. Experimental Kueue, MultiKueue and Volcano adapters are optional dependencies; planned retry and fencing semantics below are not all implemented. See the [execution abstraction](execution-abstraction.md) for interfaces, configuration, and staged delivery.
 
 ## 1. Architecture decisions
 
@@ -20,8 +23,8 @@ The default path uses native Pods with default-scheduler in one cluster. Experim
 | Argo YAML as input | Reuse the authoring format without promising complete execution semantics or Argo CLI/UI compatibility |
 | A dedicated WorkflowRun CRD | Separate resources from Argo Workflow and avoid competing controllers |
 | Active state in the Kubernetes API | PostgreSQL-backed business admission, audit transactions, and shared business-table contracts are outside scope |
-| One Pod per node attempt | Avoid overlapping Job, Argo, and Milos retry mechanisms |
-| Finalize from Pod status | No output-parameter collection, executor, result bridge, or application callbacks in the first release |
+| One primary object per node attempt, a Pod or TrainJob | Avoid overlapping Job, Argo, and Milos retry mechanisms |
+| Finalize from verified Pod status or a TrainJob terminal condition | No output-parameter collection, executor, result bridge, or application callbacks in the first release |
 | Separate DAG progression, admission, and node scheduling | Preserve responsibility boundaries across Milos, Kueue/MultiKueue, and Volcano |
 | Planned DRA-backed profiles | ResourceProfile references approved device templates; DRA owns inventory/allocation; pool hierarchy is a read-only view |
 

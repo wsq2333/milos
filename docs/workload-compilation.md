@@ -7,8 +7,9 @@ Estimated reading time: 4 minutes.
 
 [Execution identity Phase 1](trainjob-execution.md) subsequently changed the
 request envelope. The original extraction below describes the earlier baseline.
-Today `workload.Compile` wraps the independently owned PodSpec in a typed
-creation input. Observation and cleanup use identity alone.
+Today `workload.Compile` selects an independently owned PodSpec or a typed
+[TrainJob input](trainjob-execution.md) for creation. Observation and cleanup
+use identity alone.
 
 ## Goal and baseline behavior
 

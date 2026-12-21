@@ -18,6 +18,10 @@ func ValidateConfiguration(c Configuration) error {
 		return fmt.Errorf("invalid Volcano queueName")
 	}
 	switch c.Backend {
+	case TrainJobBackend:
+		if c.Scheduler != "default-scheduler" || c.QueueName != "" || c.AdmissionCheck != "" || len(c.WorkerClusters) != 0 {
+			return fmt.Errorf("TrainJob requires local default scheduling without admission")
+		}
 	case NativeBackend:
 		if c.QueueName != "" || c.AdmissionCheck != "" || len(c.WorkerClusters) != 0 {
 			return fmt.Errorf("native-pod cannot configure Kueue or MultiKueue")

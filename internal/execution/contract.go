@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	TrainJobBackend   = "trainjob"
 	NativeBackend     = "native-pod"
 	KueueBackend      = "kueue-pod"
 	MultiKueueBackend = "multikueue-pod"
@@ -40,7 +41,27 @@ type Configuration struct {
 
 // Workload holds the typed input for Ensure. Pod is the only v1 payload.
 type Workload struct {
-	Pod *corev1.PodSpec
+	Pod      *corev1.PodSpec
+	TrainJob *TrainJobInput
+}
+
+// TrainJobInput is the complete creation payload, independent of Trainer client libraries.
+type TrainJobInput struct {
+	RuntimeRef     string
+	RuntimeUID     string
+	RuntimeDigest  string
+	NumNodes       int32
+	NumProcPerNode int32
+	Image          string
+	Command, Args  []string
+	Env            []corev1.EnvVar
+	Resources      corev1.ResourceRequirements
+	Volumes        []corev1.Volume
+	Mounts         []corev1.VolumeMount
+}
+
+type WorkerSummary struct {
+	Desired, Scheduled, Ready int32
 }
 
 type Request struct {
@@ -75,6 +96,7 @@ type Handle struct {
 }
 
 type Observation struct {
+	Workers      *WorkerSummary
 	Stage        string
 	Message      string
 	StartedAt    *time.Time

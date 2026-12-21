@@ -6,7 +6,7 @@
 
 Milos 的目标是提升训练与推理工作流的调度和资源分配效率：让各阶段匹配合适的计算资源，减少排队与资源空闲，改善工作流完成时间和资源利用效率。
 
-当前实现通过原生 `WorkflowRun` 资源执行有限时长的 Pod DAG，支持依赖管理、并行度限制、取消、工作流及节点总超时、节点运行超时、等待原因展示和重启恢复。默认使用原生 Pod 与 `default-scheduler`；Kueue、MultiKueue 和 Volcano 是可选的实验性集成。机器学习资源分配策略、分布式训练负载与在线推理支持仍属于后续方向。
+Milos 使用原生 `WorkflowRun` 资源执行有限时长的 DAG，默认采用 Pod 和 `default-scheduler`。实验性的 [TrainJob 后端](docs/trainjob-execution.md) 允许在同一 DAG 中编排 Pod 任务和固定规模的 PyTorch 分布式训练。Pod 可选接入 Kueue、MultiKueue 和 Volcano。机器学习资源分配策略与在线推理仍属于后续方向。
 
 > 原型阶段：单元测试与隔离 API 测试已通过；已在共享集群验证 Kueue、Volcano 下的小规模 CPU DAG 和取消清理。GPU、MultiKueue 与生产规模验收仍待完成。
 
@@ -14,7 +14,8 @@ Milos 的目标是提升训练与推理工作流的调度和资源分配效率�
 
 | 功能 | 状态 | 提供的能力 |
 | --- | --- | --- |
-| 工作流编排 | 已实现 | 有限时长 Pod DAG、依赖追踪与并行度限制 |
+| 工作流编排 | 已实现 | 有限时长 DAG、依赖追踪与并行度限制 |
+| [分布式训练](config/samples/trainjob.yaml) | 实验性，限本地 v2 | 每个固定规模的 PyTorch TrainJob 占用一个并行名额并产生一个结果 |
 | Argo 风格编写格式 | 已实现子集 | 将严格 Milos YAML 编译为 WorkflowRun；标准 Argo 导入仍在规划中 |
 | ResourceProfile 目录与约束 | 已实现，限 native/default | 列出 profile、查看指导与边界，并执行 Pod 选择器、toleration 和资源检查 |
 | 重启安全执行 | 已实现 | 在创建资源前持久化执行决策与身份 |
@@ -33,11 +34,13 @@ flowchart LR
     W["WorkflowRun<br/>不可变 spec + 持久化 status"] <--> R["Reconciler<br/>协调与持久化"]
     R <--> P["DAG Planner<br/>依赖与并行度"]
     W --> C["Workload Compiler<br/>定义 + 已解析快照"]
-    C -->|Pod 执行输入| R
+    C -->|Pod 或 TrainJob 执行输入| R
     R <--> B["Backend Router<br/>Ensure / Observe / Stop / Collect"]
     B --> N["NativePod<br/>默认本地执行"]
     B --> S["ScheduledPod<br/>可选集成"]
     N --> K["Kubernetes Pods"]
+    B --> T["TrainJob"]
+    T --> J["Kubeflow Trainer + JobSet"] --> K
     S <--> Q["Kueue / MultiKueue / Volcano"]
     S --> K
     Q --> K
@@ -45,10 +48,10 @@ flowchart LR
 
 - **工作流核心**：planner 计算就绪节点，不感知队列或调度器类型；reconciler 在创建资源前持久化执行意图，在启动后继前持久化前驱终态。
 - **执行身份** — 只有 `Ensure` 需要[编译后的工作负载](docs/workload-compilation.md)。观察和清理使用执行键和[主资源引用](docs/execution-abstraction.md)。v1 的主资源为本地 Pod 或管理集群的 Pod。
-- **执行层**：各后端复用 Pod 身份校验与生命周期逻辑。Kueue 负责准入，MultiKueue 负责远端分发，Volcano 负责节点调度。Milos 直接观察 worker 资源，再接受远端结果或确认清理完成。
+- **执行层**：Pod 后端复用 Pod 身份校验与生命周期逻辑。Kueue 负责准入，MultiKueue 负责远端分发，Volcano 负责节点调度。Milos 直接观察 worker 资源，再接受远端结果或确认清理完成。
 - **持久化状态**：`WorkflowRun.spec` 保存不可变输入，`status` 保存节点结果和资源身份。活跃状态存放在 Kubernetes API 中，无需外部数据库。
 
-当前支持 native/default、native/Volcano、Kueue/default、Kueue/Volcano、MultiKueue/default。每个节点对应一个 Pod；尚不支持 MultiKueue/Volcano 和多 Pod gang。自动重试与结果自动回收尚未启用，也不保证跨集群 exactly-once 执行。
+**v1** 每个节点对应一个 Pod，支持 native/default、native/Volcano、Kueue/default、Kueue/Volcano、MultiKueue/default。**v2** 按节点选择后端，仅支持无队列准入的本地默认调度。参见[混合 DAG 示例](config/samples/trainjob.yaml)和[启用说明](docs/trainjob-execution.md)。尚不支持 gang 调度、自动重试或自动回收，也不保证跨集群 exactly-once 执行。
 
 ## 代码结构
 
@@ -64,12 +67,13 @@ milos/
 │   ├── resources/           # Profile validation, resolution and snapshot digests
 │   ├── workflow/            # Pure DAG validation and planner
 │   ├── controller/          # Reconciliation, durable decisions and node timeouts
-│   ├── workload/            # Typed workload compilation (Pod in v1)
+│   ├── workload/            # Typed Pod and TrainJob compilation
 │   ├── execution/           # Execution keys, primary references and lifecycle
 │   ├── backends/
 │   │   ├── router.go        # Select the execution path
 │   │   ├── nativepod/       # Default local Pod backend
-│   │   └── scheduledpod/    # Kueue, MultiKueue and Volcano adapters
+│   │   ├── scheduledpod/    # Kueue, MultiKueue and Volcano adapters
+│   │   └── trainjob/        # Local Kubeflow Trainer lifecycle and worker evidence
 │   └── pod/                 # Shared Pod lifecycle, identity and ownership checks
 ├── config/
 │   ├── crd/                # Generated CRD schemas and Kustomize entrypoint
@@ -112,7 +116,7 @@ kubectl --context YOUR_CONTEXT create --validate=strict -f /tmp/workflowrun.yaml
 
 参见 [编写示例](examples/milos/profile-workflow.yaml)、[ResourceProfile 示例](examples/milos/resourceprofile.yaml) 和 [使用方式与支持边界](docs/profile-authoring.md)。平台 profile 提供精确节点标签约束、调度容忍及资源数量边界。控制器在创建 Pod 前持久化解析结果和执行决策；重启或 profile 删除不会改变已接受的执行。省略需求时保留原有路径。
 
-首版仅支持本地 native Pod/default-scheduler。标准 Argo 导入、参数、任务分类/优先级/耗时扩展、分布式执行及 profile 感知的 Kueue/Volcano 集成仍不支持，并会被拒绝。[完整扩展设计](docs/milos-extensions.md) 保留为路线图。单元与隔离 API 测试不代表真实 GPU 放置或性能已验证。
+首版仅支持本地 native Pod/default-scheduler。标准 Argo 导入、参数、任务分类/优先级/耗时扩展、TrainJob 编写及 profile 感知的 Kueue/Volcano 集成仍不支持，并会被拒绝。[完整扩展设计](docs/milos-extensions.md) 保留为路线图。单元与隔离 API 测试不代表真实 GPU 放置或性能已验证。
 
 ### ResourceProfile 目录
 
@@ -151,7 +155,7 @@ DRA 集成仍是规划，尚未实现。现有 device-plugin profile 保持原�
 - [x] **增加节点超时控制**：节点总耗时及主容器运行预算、节点级覆盖和等待原因展示；已有单元测试与隔离 API 测试覆盖，真实集群验收仍待完成。
 - [x] **增加原生 ResourceProfile 与目录发现**：严格 Milos 编写格式、持久化 native/default 决策、强制执行的节点选择与资源边界，以及 profile list/describe；硬件观测和真实 GPU 放置仍未验证。
 - [x] **解耦执行身份。** 引入类型明确的创建输入和主资源引用，保留 v1 Pod API 与现有调度路径。
-- [ ] **接入 [TrainJob](docs/trainjob-execution.md)。** 用一个 DAG 节点表示固定规模的分布式训练任务，允许同一工作流复用现有 Pod 节点。
+- [x] **接入实验性 [TrainJob 后端](docs/trainjob-execution.md)。** 混合 DAG 和重启恢复已通过隔离测试，真实多卡通信、故障和清理验证待完成。
 - [ ] **H1 — 复用设备清单**：只读 Node/ResourceSlice 目录、可信补充信息和分层视图，不另建重复的设备数据库。
 - [ ] **H2 — 增加 DRA 原生 profile**：经过批准的 claim template、不可变策略约束、claim 身份与清理，以及重启恢复；保留现有 profile 行为。
 - [ ] **H3 — 集成 Kueue DRA 与 TAS**：配额映射、设备可行性检查、经过授权的优先级和等待诊断；Volcano 单独验证。

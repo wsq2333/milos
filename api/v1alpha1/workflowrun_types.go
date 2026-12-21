@@ -30,6 +30,7 @@ type WorkflowRunList struct {
 // +kubebuilder:validation:XValidation:rule="self.execution == oldSelf.execution",message="execution is immutable"
 // +kubebuilder:validation:XValidation:rule="self.executionPolicy == oldSelf.executionPolicy",message="executionPolicy is immutable"
 // +kubebuilder:validation:XValidation:rule="oldSelf.desiredState != 'Cancelled' || self.desiredState == 'Cancelled'",message="cancellation cannot be reversed"
+// +kubebuilder:validation:XValidation:rule="self.execution.contractVersion == 'v2' || self.definition.nodes.all(n, !has(n.trainJob))",message="trainJob requires execution contract v2"
 type WorkflowRunSpec struct {
 	Definition WorkflowDefinition `json:"definition"`
 	// +kubebuilder:default={backend:native-pod,contractVersion:v1,admission:{provider:None},placement:{provider:Local},scheduler:{name:default-scheduler}}
@@ -56,7 +57,10 @@ type WorkflowDefinition struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.trainJob) || !has(self.requirements)",message="TrainJob profiles are unsupported"
 type NodeSpec struct {
+	// +optional
+	TrainJob *TrainJobSpec `json:"trainJob,omitempty"`
 	// +optional
 	Requirements *TaskRequirements `json:"requirements,omitempty"`
 	// Timeouts overrides workflow node defaults field by field. Zero disables a limit.
@@ -94,10 +98,13 @@ type ContainerSpec struct {
 	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="(self.contractVersion == 'v1') == has(self.backend)",message="v1 requires backend and v2 omits it"
+// +kubebuilder:validation:XValidation:rule="self.contractVersion != 'v2' || (self.admission.provider == 'None' && self.placement.provider == 'Local' && self.scheduler.name == 'default-scheduler' && !has(self.admission.queueRef) && !has(self.placement.workerClusters) && !has(self.placement.admissionCheck) && !has(self.scheduler.queueName))",message="v2 requires local default scheduling without admission"
 type ExecutionConfig struct {
+	// +optional
 	// +kubebuilder:validation:Enum=native-pod;kueue-pod;multikueue-pod
-	Backend string `json:"backend"`
-	// +kubebuilder:validation:Enum=v1
+	Backend string `json:"backend,omitempty"`
+	// +kubebuilder:validation:Enum=v1;v2
 	ContractVersion string          `json:"contractVersion"`
 	Admission       AdmissionConfig `json:"admission"`
 	Placement       PlacementConfig `json:"placement"`
@@ -183,11 +190,15 @@ type WorkflowRunStatus struct {
 }
 
 type NodeStatus struct {
+	// Only training nodes use these fields. Pod nodes retain podName and podUID.
+	Primary         *PrimaryResource         `json:"primary,omitempty"`
+	TrainingRuntime *TrainingRuntimeSnapshot `json:"trainingRuntime,omitempty"`
+	Workers         *WorkerSummary           `json:"workers,omitempty"`
 	// +optional
 	Decision *ExecutionDecision `json:"decision,omitempty"`
 	// IntentRecordedAt is committed before any backend creation and never reset.
 	IntentRecordedAt *metav1.Time `json:"intentRecordedAt,omitempty"`
-	// StartedAt comes from the identity-verified main container, including remote execution.
+	// StartedAt records the verified main container start or earliest observed trainer start.
 	StartedAt  *metav1.Time `json:"startedAt,omitempty"`
 	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 	// Stage describes execution progress independently of the planner phase.
@@ -217,4 +228,35 @@ type NodeStatus struct {
 	PodUID                  string       `json:"podUID,omitempty"`
 	Reason                  string       `json:"reason,omitempty"`
 	CleanupComplete         bool         `json:"cleanupComplete,omitempty"`
+}
+
+// TrainJobSpec describes one fixed-size, homogeneous Torch group.
+type TrainJobSpec struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	RuntimeRef string `json:"runtimeRef"`
+	// +kubebuilder:validation:Minimum=1
+	NumNodes int32 `json:"numNodes"`
+	// +kubebuilder:validation:Minimum=1
+	NumProcPerNode int32 `json:"numProcPerNode"`
+}
+
+type PrimaryResource struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	UID        string `json:"uid,omitempty"`
+}
+
+type TrainingRuntimeSnapshot struct {
+	UID             string `json:"uid"`
+	SpecDigest      string `json:"specDigest"`
+	CompilerVersion string `json:"compilerVersion"`
+	Digest          string `json:"digest"`
+}
+
+type WorkerSummary struct {
+	Desired   int32 `json:"desired"`
+	Scheduled int32 `json:"scheduled"`
+	Ready     int32 `json:"ready"`
 }

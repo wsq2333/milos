@@ -93,7 +93,9 @@ func Resolve(ctx context.Context, reader client.Reader, run *v1.WorkflowRun) (ma
 		if n.Requirements == nil {
 			continue
 		}
-		if run.Spec.Execution.Backend != "native-pod" || run.Spec.Execution.Scheduler.Name != "default-scheduler" {
+		c := run.Spec.Execution
+		localV2 := c.ContractVersion == "v2" && c.Backend == "" && c.Admission.Provider == "None" && c.Placement.Provider == "Local"
+		if n.TrainJob != nil || (!localV2 && c.Backend != "native-pod") || c.Scheduler.Name != "default-scheduler" {
 			return nil, fmt.Errorf("node %q: profiles currently require native-pod/default-scheduler", n.Name)
 		}
 		name := n.Requirements.ProfileRef.Name
